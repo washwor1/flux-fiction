@@ -215,3 +215,28 @@ def test_setup_logging_replaces_handlers_and_supports_quiet(tmp_path: Path, caps
     logging.getLogger("flux_fiction.test").info("console-visible")
     captured = capsys.readouterr()
     assert "console-visible" in captured.err
+
+
+def test_start_time_source_defaults_to_observed_and_validates():
+    base = {"job_traces": "/tmp/trace.csv", "backend": "mock"}
+
+    assert api_config._to_dataclass(dict(base)).start_time_source == "observed"
+    assert api_config._to_dataclass(dict(base, start_time_source="event")).start_time_source == "event"
+    with pytest.raises(ValueError):
+        api_config._to_dataclass(dict(base, start_time_source="wall"))
+
+
+def test_start_time_source_cli_override_wins_over_toml(tmp_path: Path):
+    trace_path = tmp_path / "trace.csv"
+    trace_path.write_text("JobID\n", encoding="utf-8")
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[flux_fiction]\n"
+        f"job_traces = {json.dumps(str(trace_path))}\n"
+        "backend = \"mock\"\n"
+        "start_time_source = \"observed\"\n",
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(config_file=str(config_path), job_traces=None, start_time_source="event")
+
+    assert api_config.from_toml(args).start_time_source == "event"

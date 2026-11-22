@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Any
+from typing import Optional, Any, Literal
 import logging
 import sys
 import os
@@ -160,6 +160,12 @@ class ExperimentConfig:
     backend: Optional[str] = "flux"
     batch_job_starts: bool = True
     account_system_latency: bool = True
+    # With account_system_latency and faketime: where a job's STARTED (and its
+    # completion, STARTED + runtime) comes from. "observed" = the faked-clock time
+    # at which Flux started the job, so scheduler/emulator latency delays both the
+    # start and the finish, as on a real system. "event" = the logical time of the
+    # event that triggered the scheduling pass (latency never moves the job).
+    start_time_source: str = "observed"
     jobtap_logging: bool = False
     rabbit_storage_emit_dw: bool = False
     rabbit_storage_name: str = "rabbit"
@@ -236,6 +242,7 @@ class ExperimentConfigModel(BaseModel):
     backend: Optional[str] = "flux"
     batch_job_starts: bool = True
     account_system_latency: bool = True
+    start_time_source: Literal["observed", "event"] = "observed"
     jobtap_logging: bool = False
     rabbit_storage_emit_dw: bool = False
     rabbit_storage_name: str = "rabbit"
@@ -377,6 +384,7 @@ def from_toml(args: dict) -> ExperimentConfig:
         "faketime_near_event_threshold",
         "quiescent_accumulation_window",
         "account_system_latency",
+        "start_time_source",
         "jobtap_logging",
         "submit_novalidate",
         "otel_enabled",

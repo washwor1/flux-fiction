@@ -37,6 +37,9 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Where a job's STARTED comes from under faketime (see Simulation.start_job).
+START_TIME_SOURCES = ("observed", "event")
+
 # How often (in time-steps) to stat the early-finalize sentinel. Cheap next to
 # the status.json write that already happens every step, but throttled anyway.
 EARLY_FINALIZE_CHECK_EVERY = 10
@@ -167,6 +170,7 @@ def run(
         complete_job_hook=exec_validator.complete_job,
         batch_job_starts=config.batch_job_starts,
         account_system_latency=config.account_system_latency,
+        start_time_source=getattr(config, "start_time_source", "observed"),
         jobtap_logging=config.jobtap_logging,
         async_submit=getattr(config, "async_submit", False),
         submit_novalidate=getattr(config, "submit_novalidate", False),
@@ -429,6 +433,7 @@ class Simulation(object):
             progress=None,
             batch_job_starts: bool = True,
             account_system_latency: bool = True,
+            start_time_source: str = "observed",
             jobtap_logging: bool = False,
             async_submit: bool = False,
             submit_novalidate: bool = False,
@@ -479,6 +484,11 @@ class Simulation(object):
         self.kvs_module_name = "content-sqlite"
         self.batch_job_starts = bool(batch_job_starts)
         self.account_system_latency = bool(account_system_latency)
+        if start_time_source not in START_TIME_SOURCES:
+            raise ValueError(
+                f"start_time_source must be one of {START_TIME_SOURCES}, got {start_time_source!r}"
+            )
+        self.start_time_source = start_time_source
         self.jobtap_logging = bool(jobtap_logging)
         self.output_dir = output_dir
         self.faketime_controller = faketime_controller
@@ -1081,14 +1091,25 @@ class Simulation(object):
                 self.start_job_hook(self, job)
 
             if self.account_system_latency and self.faketime_controller is not None:
-                # Faketime is an observation channel for Flux, not simulator
-                # truth.  Scheduler/emulator wall lag must not move STARTED or
-                # the completion event derived from it.
+                # Flux and Fluxion run on the faked clock: this is the time at
+                # which Flux actually started the job, including any scheduler
+                # or emulator latency since the triggering event. It is always
+                # recorded as FLUX_OBSERVED_START.
                 job.flux_observed_start = models.qtime(
                     self.faketime_controller.current_effective_time()
                 )
                 job.ack_start(self.adapter)
-                start_time = models.qtime(self.current_time)
+                if self.start_time_source == "observed":
+                    # Latency delays the start and therefore the completion
+                    # (STARTED + runtime), as it would on a real system. Never
+                    # earlier than the triggering event's logical time.
+                    start_time = max(job.flux_observed_start, models.qtime(self.current_time))
+                else:
+                    # "event": stamp the logical time of the triggering event.
+                    # The schedule then looks as if the scheduler responded
+                    # instantly, although Flux made the decision on a clock
+                    # that may be ahead by the accumulated latency.
+                    start_time = models.qtime(self.current_time)
                 job.mark_started(start_time)
             elif self.account_system_latency:
                 start_time = models.qtime(self.current_time)

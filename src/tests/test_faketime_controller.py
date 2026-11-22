@@ -203,7 +203,7 @@ def test_simulation_advances_faketime_before_event_callbacks(tmp_path):
     assert calls[1] == ("event", None)
 
 
-def test_simulation_keeps_logical_start_separate_from_observed_faketime(tmp_path):
+def test_event_start_source_keeps_logical_start_separate_from_observed_faketime(tmp_path):
     class Controller:
         def current_effective_time(self):
             return 123.456789
@@ -229,6 +229,7 @@ def test_simulation_keeps_logical_start_separate_from_observed_faketime(tmp_path
         {"job1": job},
         output_dir=str(tmp_path) + "/",
         faketime_controller=Controller(),
+        start_time_source="event",
     )
     simulation.current_time = 200.0
 
@@ -238,3 +239,78 @@ def test_simulation_keeps_logical_start_separate_from_observed_faketime(tmp_path
     assert job.state_transitions["STARTED"] == 200.0
     assert job.complete_time == pytest.approx(210.0)
     assert job.flux_observed_start == 123.456789
+
+
+def _started_job(tmp_path, observed, current, **sim_kwargs):
+    class Controller:
+        def current_effective_time(self):
+            return observed
+
+    class Adapter:
+        def ack_start(self, jobid):
+            pass
+
+    job = models.Job(
+        nnodes=1,
+        ncpus=1,
+        submit_time=100.0,
+        elapsed_time=10.0,
+        timelimit=20.0,
+        gap=0.25,
+    )
+    job._jobid = "job1"
+    job.record_state_transition("SUBMITTED", 100.0)
+    event_list = events.EventList()
+    simulation = Simulation(
+        Adapter(),
+        event_list,
+        {"job1": job},
+        output_dir=str(tmp_path) + "/",
+        faketime_controller=Controller(),
+        **sim_kwargs,
+    )
+    simulation.current_time = current
+    simulation.start_job("job1")
+    return job, simulation
+
+
+def test_default_start_source_is_observed_and_latency_delays_completion(tmp_path):
+    # Flux started the job 5.5 s after the triggering event (scheduler latency).
+    job, simulation = _started_job(tmp_path, observed=205.5, current=200.0)
+
+    assert simulation.start_time_source == "observed"
+    assert job.flux_observed_start == 205.5
+    assert job.start_time == 205.5
+    assert job.state_transitions["STARTED"] == 205.5
+    assert job.complete_time == pytest.approx(215.5)
+    assert job.queue_wait_time() == pytest.approx(105.5)
+    # The completion event is scheduled at the delayed finish, not event time + runtime.
+    assert simulation.step_expect[models.qtime(215.5)]["finishes"] == 1
+    assert models.qtime(210.0) not in simulation.step_expect
+
+
+def test_observed_start_is_never_earlier_than_the_triggering_event(tmp_path):
+    job, _ = _started_job(tmp_path, observed=199.0, current=200.0)
+
+    assert job.flux_observed_start == 199.0
+    assert job.start_time == 200.0
+    assert job.complete_time == pytest.approx(210.0)
+
+
+def test_event_start_source_ignores_latency(tmp_path):
+    job, _ = _started_job(tmp_path, observed=205.5, current=200.0, start_time_source="event")
+
+    assert job.flux_observed_start == 205.5
+    assert job.start_time == 200.0
+    assert job.complete_time == pytest.approx(210.0)
+
+
+def test_start_time_source_rejects_unknown_value(tmp_path):
+    with pytest.raises(ValueError):
+        Simulation(
+            object(),
+            events.EventList(),
+            {},
+            output_dir=str(tmp_path) + "/",
+            start_time_source="wall",
+        )
