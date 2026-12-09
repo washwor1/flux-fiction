@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import math
 from pathlib import Path
@@ -25,6 +25,20 @@ def _parse_datetime(value: str) -> datetime:
         except ValueError:
             continue
     return datetime.fromisoformat(text)
+
+
+def _utc_epoch(dt: datetime) -> float:
+    """Epoch seconds of a trace timestamp, reading a naive value as UTC.
+
+    The engine parses an unshaken row's ``Submit`` string as UTC
+    (``models.datetime_to_epoch``); a shaken row's ``t_submit`` must use the
+    same convention. ``datetime.timestamp()`` on a naive value uses the host's
+    local zone, which moved every shaken job by the host's UTC offset
+    (flux-fiction#52) and made the same seed give different traces per host.
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def _format_datetime(dt: datetime) -> str:
@@ -216,7 +230,7 @@ def shake_interarrival(
         sign = -1.0 if rng.random() < 0.5 else 1.0
         delta = sign * perturb * rng.random()
         out[idx]["Submit"] = _format_datetime(submit_times[idx] + timedelta(seconds=delta))
-        out[idx]["t_submit"] = "{:.6f}".format((submit_times[idx] + timedelta(seconds=delta)).timestamp())
+        out[idx]["t_submit"] = "{:.6f}".format(_utc_epoch(submit_times[idx] + timedelta(seconds=delta)))
     return out
 
 
