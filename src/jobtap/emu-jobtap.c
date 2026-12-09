@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 #include <flux/core.h>
@@ -53,6 +54,11 @@ struct emulator {
     size_t buf_head;
     
     bool batch_job_starts;   
+    /* Ablation: skip Gate 3 (allocated jobs registered with Sim Exec and
+     * started) before replying to the emulator. Set by the reset RPC's
+     * "disable_gate3" key or FF_DISABLE_GATE3=1 in the broker environment. */
+    bool disable_gate3;
+    bool gate3_env;
     bool log_enabled;
     bool otel_enabled;
     char otel_socket[256];
@@ -395,7 +401,11 @@ static void maybe_finish_after_quiescence(struct emulator *emu)
 
     log_snapshot(emu, "maybe_finish_after_quiescence(check)");
 
-    if (postprobe_alloc_to_start_met(emu)) {
+    if (emu->disable_gate3) {
+        if (emu->log_enabled)
+            flux_log(emu->h, LOG_DEBUG, "gate 3 disabled; replying to emulator");
+        reply_and_advance(emu);
+    } else if (postprobe_alloc_to_start_met(emu)) {
         if (emu->log_enabled)
             flux_log(emu->h, LOG_DEBUG, "postprobe guard met; replying to emulator");
         reply_and_advance(emu);
@@ -950,6 +960,7 @@ static void reset_cb(flux_t *h, flux_msg_handler_t *mh,
     (void)mh;
     bool keep_timestep = false;
     bool batch_job_starts = true;
+    bool disable_gate3 = false;
     bool log_enabled = emu ? emu->log_enabled : true;
     bool otel_enabled = emu ? emu->otel_enabled : false;
     const char *otel_socket = emu ? emu->otel_socket : NULL;
@@ -970,6 +981,9 @@ static void reset_cb(flux_t *h, flux_msg_handler_t *mh,
             json_t *bjs = json_object_get(root, "batch_job_starts");
             if (bjs && json_is_boolean(bjs))
                 batch_job_starts = json_boolean_value(bjs);
+            json_t *dg3 = json_object_get(root, "disable_gate3");
+            if (dg3 && json_is_boolean(dg3))
+                disable_gate3 = json_boolean_value(dg3);
             json_t *le = json_object_get(root, "log_enabled");
             if (le && json_is_boolean(le))
                 log_enabled = json_boolean_value(le);
@@ -1039,6 +1053,9 @@ static void reset_cb(flux_t *h, flux_msg_handler_t *mh,
     }
     emulator_reset(emu, keep_timestep);
     emu->batch_job_starts = batch_job_starts;
+    emu->disable_gate3 = disable_gate3 || emu->gate3_env;
+    if (emu->disable_gate3)
+        flux_log(h, LOG_WARNING, "emu-jobtap: quiescence gate 3 DISABLED (ablation)");
     if (emu->log_enabled) {
         flux_log(h, LOG_INFO, "emu-jobtap: batch_job_starts=%d log_enabled=%d",
                  emu->batch_job_starts ? 1 : 0,
@@ -1054,6 +1071,11 @@ int flux_plugin_init (flux_plugin_t *p)
     struct emulator *emu = emulator_create();
     if (!emu) return -1;
     emu->batch_job_starts = true;
+    {
+        const char *g3 = getenv("FF_DISABLE_GATE3");
+        emu->gate3_env = (g3 && strcmp(g3, "1") == 0);
+        emu->disable_gate3 = emu->gate3_env;
+    }
     emu->log_enabled = true;
     emu->otel_enabled = false;
     emu->otel_socket[0] = '\0';

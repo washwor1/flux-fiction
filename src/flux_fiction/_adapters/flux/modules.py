@@ -106,6 +106,7 @@ def reset_jobtap_plugin(
     otel_enabled=False,
     otel_socket=None,
     otel_service_name="flux-fiction-jobtap",
+    disable_gate3=False,
 ):
     try:
         flux_handle.rpc(
@@ -113,6 +114,7 @@ def reset_jobtap_plugin(
             payload={
                 "keep_timestep": keep_timestep,
                 "batch_job_starts": batch_job_starts,
+                "disable_gate3": bool(disable_gate3),
                 "log_enabled": log_enabled,
                 "otel_enabled": otel_enabled,
                 "otel_socket": otel_socket,
