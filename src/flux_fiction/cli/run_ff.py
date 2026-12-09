@@ -188,7 +188,8 @@ def _watch_walltime_budget(
     event log, transitions, allocations and summary). Too small and the wall
     arrives mid-write; the outputs are the whole point of finishing early.
     """
-    trigger_at = time.time() + max(0.0, budget_seconds - reserve_seconds)
+    started = time.time()
+    trigger_at = started + max(0.0, budget_seconds - reserve_seconds)
     sentinel = output_dir / ".finalize_now"
     while proc.poll() is None:
         remaining = trigger_at - time.time()
@@ -212,8 +213,49 @@ def _watch_walltime_budget(
                     file=sys.stderr,
                     flush=True,
                 )
-            return
+            break
         time.sleep(min(5.0, max(0.5, remaining)))
+    _enforce_hard_wall_limit(proc, output_dir, started + budget_seconds)
+
+
+HARD_WALL_GRACE_SECONDS = 30.0
+
+
+def _enforce_hard_wall_limit(
+    proc: subprocess.Popen[str],
+    output_dir: Path,
+    deadline: float,
+) -> None:
+    """Per-run hard wall limit: a run still alive at its budget is killed.
+
+    Early finalize asks the simulation to stop, but a Flux instance whose
+    teardown hangs keeps the run (and, in an ensemble, the node) alive until
+    the allocation expires. At the budget the run's process group gets
+    SIGTERM, then SIGKILL after a grace period, and the run is marked
+    truncated (``wall_limit_killed`` in output/) so it is never mistaken for
+    a complete run.
+    """
+    while proc.poll() is None and time.time() < deadline:
+        time.sleep(min(5.0, max(0.5, deadline - time.time())))
+    if proc.poll() is not None:
+        return
+    marker = output_dir / "wall_limit_killed"
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            "run exceeded its wall budget; SIGTERM at {:.0f}\n".format(time.time()),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    print("Run exceeded its wall budget; terminating its process group", file=sys.stderr, flush=True)
+    _terminate_process_group(proc, signal.SIGTERM)
+    grace_end = time.time() + HARD_WALL_GRACE_SECONDS
+    while proc.poll() is None and time.time() < grace_end:
+        time.sleep(0.5)
+    if proc.poll() is None:
+        print("Run ignored SIGTERM; killing its process group", file=sys.stderr, flush=True)
+        _terminate_process_group(proc, signal.SIGKILL)
 
 
 def _watch_broker_log_for_fatal_error(
@@ -978,6 +1020,7 @@ def main() -> int:
 
     faketime_env: dict[str, str] = {}
     first_submit = None
+    faketime_lib = None
     if not args.no_faketime:
         faketime_lib = remap_path(args.faketime_lib)
         if not args.dry_run and not faketime_lib.exists():
@@ -1207,6 +1250,7 @@ def main() -> int:
     if proc is None:
         return 1
 
+    status_merged_trace = None
     if dftracer_env:
         try:
             merged_trace, merged_event_count = merge_dftracer_traces(
@@ -1224,6 +1268,7 @@ def main() -> int:
                 status.update(dftracer_merged_trace=None, dftracer_merged_events=0)
                 print("WARNING: DFTracer was enabled but wrote no trace files", file=sys.stderr)
             else:
+                status_merged_trace = merged_trace
                 status.update(
                     dftracer_merged_trace=str(merged_trace),
                     dftracer_merged_events=merged_event_count,
@@ -1281,6 +1326,24 @@ def main() -> int:
             print(f"  ... {len(broker_errors) - 5} more matching lines", file=sys.stderr)
 
     rc = proc.returncode or (1 if broker_errors or interrupted_reason is not None else 0)
+    if not getattr(args, "no_run_contract", False):
+        try:
+            from flux_fiction.cli.run_contract import write_run_contract
+
+            write_run_contract(
+                run_root=run_root,
+                generated_config=generated_config,
+                trace_path=trace_path,
+                env=env,
+                src_root=Path(__file__).resolve().parents[3],
+                faketime_mode=None if args.no_faketime else args.faketime_mode,
+                faketime_lib=str(faketime_lib) if faketime_lib else None,
+                merged_trace=status_merged_trace,
+                return_code=rc,
+            )
+        except Exception as exc:
+            print(f"WARNING: could not write the run contract files: {type(exc).__name__}: {exc}", file=sys.stderr)
+            status.update(run_contract_error=f"{type(exc).__name__}: {exc}")
     status.update(
         state="succeeded" if rc == 0 else "failed",
         finished_at=utcnow_iso(),
