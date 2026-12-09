@@ -106,10 +106,11 @@ class FluxAdapter:
 
     # A job whose sim-exec.start request is still held here is RUN in Flux, and
     # only sim-exec can end it. When the engine stops early (wall budget, early
-    # finalize, failure) such jobs remain; once this process exits, nothing
-    # answers the job-manager's sim-exec.kill, so `flux start`'s cleanup
-    # (`flux cancel --all` then `flux queue idle`) waits forever and the broker
-    # never exits. Release them through the exec protocol instead: start (if
+    # finalize, failure) such jobs remain. flux-core < 0.88 has no exec-service
+    # disconnect handler, so after this process exits they keep start_pending,
+    # never post "clean" once `flux start`'s cleanup cancels them, and
+    # `flux queue idle` waits forever (0.88+ clears start_pending on
+    # disconnect). Release them through the exec protocol instead: start (if
     # not yet acknowledged), finish with SIGTERM's wait status, final release.
     # Call this only after the outputs are written: the events it causes land
     # in the job eventlogs.
