@@ -66,7 +66,20 @@ class FluxAdapter:
             otel_enabled=self.simulation.otel_enabled,
             otel_socket=self.simulation.otel_bridge_socket,
             otel_service_name=self.simulation.otel_service_name + "-jobtap",
+            disable_gate3=getattr(self.simulation, "disable_gate3", False),
         )
+
+    def start_timer(self, period_s, callback):
+        """Repeating reactor timer (real monotonic time); returns the watcher."""
+        w = self._handle.timer_watcher_create(
+            float(period_s), lambda *_a, **_k: callback(), repeat=float(period_s)
+        )
+        w.start()
+        return w
+
+    def stop_timer(self, watcher):
+        watcher.stop()
+        watcher.destroy()
 
     def close(self) -> None:
         for job in self._pending_start_msgs:

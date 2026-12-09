@@ -37,6 +37,9 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Time advancement modes (see Simulation.advance / _fixed_rate_tick).
+CLOCK_MODES = ("quiescence", "fixed_rate")
+
 # Where a job's STARTED comes from under faketime (see Simulation.start_job).
 START_TIME_SOURCES = ("observed", "event")
 
@@ -184,6 +187,10 @@ def run(
         config_file=getattr(config, "config_file", None),
         source_config_file=getattr(config, "source_config_file", None),
         trace_file=config.job_traces,
+        clock_mode=getattr(config, "clock_mode", "quiescence"),
+        clock_rate=getattr(config, "clock_rate", 1.0),
+        clock_tick_s=getattr(config, "clock_tick_s", 0.01),
+        disable_gate3=getattr(config, "disable_gate3", False),
     )
 
     run_span_id = simulation.telemetry.start_span(
@@ -447,6 +454,10 @@ class Simulation(object):
             config_file: str | None = None,
             source_config_file: str | None = None,
             trace_file: str | None = None,
+            clock_mode: str = "quiescence",
+            clock_rate: float = 1.0,
+            clock_tick_s: float = 0.01,
+            disable_gate3: bool = False,
     ):
         self.event_list = event_list
         self.job_map = job_map
@@ -531,6 +542,21 @@ class Simulation(object):
             otel_service_name,
             "python-engine",
         )
+        if clock_mode not in CLOCK_MODES:
+            raise ValueError(f"clock_mode must be one of {CLOCK_MODES}, got {clock_mode!r}")
+        self.clock_mode = clock_mode
+        self.clock_rate = float(clock_rate)
+        self.clock_tick_s = float(clock_tick_s)
+        self.disable_gate3 = bool(disable_gate3)
+        if self.clock_mode == "fixed_rate":
+            if self.clock_rate <= 0 or self.clock_tick_s <= 0:
+                raise ValueError("fixed_rate needs clock_rate > 0 and clock_tick_s > 0")
+            if self.batch_job_starts:
+                raise ValueError("fixed_rate needs batch_job_starts = false")
+        self._fr_timer = None
+        self._fr_t0 = None
+        self._fr_r0 = None
+        self._fr_ticks = 0
 
     def write_status_snapshot(self, *, state: str | None = None, failure_reason: str | None = None):
         if not self.status_writer.enabled:
@@ -1245,8 +1271,96 @@ class Simulation(object):
             return True
         return False
 
+    # ------------------------------------------------------------------
+    # Fixed-rate clock (baseline): no quiescence gates. Emulated time is
+    #   E(r) = t0 + clock_rate * (r - r0)
+    # for real (monotonic, never faked: FAKETIME_DONT_FAKE_MONOTONIC=1) time r,
+    # t0 = the first event time. Every clock_tick_s real seconds a reactor
+    # timer fires every event bucket due by E, each with the shared clock
+    # pinned at the bucket's own time, then pins the clock at E. Between ticks
+    # libfaketime advances the clock at 1x, so emulated time moves in steps
+    # of about (clock_rate - 1) * clock_tick_s.
+    # ------------------------------------------------------------------
+    def _fixed_rate_now(self):
+        return self._fr_t0 + self.clock_rate * (time.monotonic() - self._fr_r0)
+
+    def _fixed_rate_stop(self):
+        if self._fr_timer is not None:
+            try:
+                self.adapter.stop_timer(self._fr_timer)
+            except Exception as e:
+                logger.debug("stop_timer failed: %r", e)
+            self._fr_timer = None
+
+    def _fixed_rate_finish(self, *, early=False):
+        self._fixed_rate_stop()
+        if early:
+            logger.warning(
+                "Early finalize requested (%s); fixed-rate run stopping with %d/%d jobs complete",
+                self.early_finalize_reason, self.num_complete, self.jobs_total,
+            )
+        self.write_status_snapshot(state="running")
+        self.post_verification()
+        self.adapter.stop_reactor()
+
+    def _fixed_rate_tick(self, *args, **kwargs):
+        if self.failed_reason:
+            self._fixed_rate_stop()
+            return
+        if self._early_finalize_requested():
+            self._fixed_rate_finish(early=True)
+            return
+        now = self._fixed_rate_now()
+        while not self.failed_reason:
+            nxt = self._next_event_time()
+            if nxt is None or float(nxt) > now:
+                break
+            self.current_time, events_at_time = next(self.event_list)
+            if self.faketime_controller is not None:
+                self.faketime_controller.advance_to(self.current_time)
+            for cb in events_at_time:
+                try:
+                    cb()
+                except Exception as e:
+                    kind = getattr(cb, "_ev_kind", "other")
+                    trace_idx = getattr(cb, "_ev_trace_idx", None)
+                    self._fail(
+                        "Event callback failed at sim_time={} kind={} trace_idx={}: {}"
+                        .format(self.current_time, kind, trace_idx, e)
+                    )
+                    self._fixed_rate_stop()
+                    raise
+            self.time_step += 1
+        self._drain_pending_submits()
+        # Expectations feed the quiescence gates only; nothing consumes them here.
+        self.step_expect.clear()
+        if now > float(self.current_time):
+            self.current_time = now
+        if self.faketime_controller is not None:
+            self.faketime_controller.advance_to(self.current_time)
+        self._fr_ticks += 1
+        if self._fr_ticks % max(1, int(round(1.0 / self.clock_tick_s))) == 0:
+            self.write_status_snapshot(state="running")
+        if (self._next_event_time() is None and self.num_submits >= self.jobs_total
+                and self.num_complete >= self.num_submits):
+            logger.info("fixed_rate: all %d jobs complete at sim_time=%s", self.num_complete, self.current_time)
+            self._fixed_rate_finish()
+
+    def _fixed_rate_start(self):
+        first = self._next_event_time()
+        self._fr_t0 = float(first) if first is not None else float(self.current_time)
+        self._fr_r0 = time.monotonic()
+        logger.info("fixed_rate clock: rate=%sx tick=%ss t0=%s", self.clock_rate, self.clock_tick_s, self._fr_t0)
+        self._fixed_rate_tick()
+        if not self.failed_reason and self._fr_timer is None and self.num_complete < max(self.jobs_total, 1):
+            self._fr_timer = self.adapter.start_timer(self.clock_tick_s, self._fixed_rate_tick)
+
     def advance(self, *args, **kwargs):
         if self.failed_reason:
+            return
+        if self.clock_mode == "fixed_rate":
+            if self._fr_t0 is None:
+                self._fixed_rate_start()
             return
         while not self.failed_reason:
             # Wrap up early rather than being SIGKILLed at the wall with an
