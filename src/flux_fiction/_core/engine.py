@@ -225,6 +225,7 @@ def _run(
         clock_rate=getattr(config, "clock_rate", 1.0),
         clock_tick_s=getattr(config, "clock_tick_s", 0.01),
         disable_gate3=getattr(config, "disable_gate3", False),
+        dispatch_due_events=getattr(config, "dispatch_due_events", True),
     )
 
     run_span_id = simulation.telemetry.start_span(
@@ -420,6 +421,8 @@ def _run(
         "quiescence_epochs": int(simulation.current_epoch),
         "last_quiescent_epoch": int(simulation.last_quiescent_epoch),
         "stale_quiescence_replies": int(simulation.stale_quiescence_replies),
+        "dispatch_due_events": bool(simulation.dispatch_due_events),
+        "due_buckets_dispatched_while_waiting": int(simulation.due_buckets_dispatched),
         "flux_observed_start_lag_samples": len(observed_start_lags),
         "flux_observed_start_lag_avg_seconds": observed_start_lag_avg,
         "flux_observed_start_lag_p95_seconds": observed_start_lag_p95,
@@ -513,6 +516,7 @@ class Simulation(object):
             clock_rate: float = 1.0,
             clock_tick_s: float = 0.01,
             disable_gate3: bool = False,
+            dispatch_due_events: bool = True,
     ):
         self.event_list = event_list
         self.job_map = job_map
@@ -603,6 +607,12 @@ class Simulation(object):
         self.clock_rate = float(clock_rate)
         self.clock_tick_s = float(clock_tick_s)
         self.disable_gate3 = bool(disable_gate3)
+        # On-time delivery of workload events while a quiescence probe is in
+        # flight (see _arm_due_timer).
+        self.dispatch_due_events = bool(dispatch_due_events)
+        self._due_timer = None
+        self._spent_due_timer = None
+        self.due_buckets_dispatched = 0
         if self.clock_mode == "fixed_rate":
             if self.clock_rate <= 0 or self.clock_tick_s <= 0:
                 raise ValueError("fixed_rate needs clock_rate > 0 and clock_tick_s > 0")
@@ -1249,6 +1259,10 @@ class Simulation(object):
             cb = models.make_tagged_cb("complete", job, lambda: self.complete_job(job), ct)
             self.event_list.add_event(ct, cb)
             self.step_expect[ct]["finishes"] += 1
+            if self.quiescence_inflight and self._due_dispatch_enabled():
+                # This completion may fall due before the event the timer is
+                # armed for.
+                self._arm_due_timer()
 
     def complete_job(self, job):
         '''
@@ -1420,6 +1434,7 @@ class Simulation(object):
             if self._fr_t0 is None:
                 self._fixed_rate_start()
             return
+        self._cancel_due_timer()
         while not self.failed_reason:
             # Wrap up early rather than being SIGKILLed at the wall with an
             # empty output directory: run the same post-sim analysis the normal
@@ -1460,6 +1475,7 @@ class Simulation(object):
                             .format(self.current_time, e)
                         )
                         raise
+                    self._arm_due_timer()
                     return
                 else:
                     logger.info(f"completes {self.num_complete} submits {self.num_submits}")
@@ -1543,6 +1559,7 @@ class Simulation(object):
                     .format(self.current_time, e)
                 )
                 raise RuntimeError("Quiescent broke") from e
+            self._arm_due_timer()
             return
 
     # def is_quiescent(self):
@@ -1550,6 +1567,93 @@ class Simulation(object):
     #     Checks for some conditions that imply the system is not quiescent
     #     '''
     #     return self.job_manager_quiescent and len(self.pending_inactivations) == 0
+
+    # ------------------------------------------------------------------
+    # On-time event delivery while the quiescence gates are pending.
+    #
+    # The faked clock keeps running at real speed while the scheduler works;
+    # it only jumps over idle time (advance_to in advance()). A real system's
+    # job timers fire when they expire whether or not the scheduler is busy,
+    # so a job that should end during a long scheduling loop must reach Flux
+    # at its end time, not after the gates pass. While a probe is in flight,
+    # a one-shot reactor timer delivers each bucket whose emulated time has
+    # arrived. Its expectations go to the jobtap first (accumulate), which
+    # marks the in-flight probe stale; the jobtap re-probes the scheduler and
+    # replies only once everything delivered so far has settled, and
+    # quiescent_cb sees the epoch change and probes again before advancing.
+    # ------------------------------------------------------------------
+    def _due_dispatch_enabled(self):
+        return (
+            self.dispatch_due_events
+            and self.clock_mode == "quiescence"
+            and self.faketime_controller is not None
+            and hasattr(self.adapter, "start_oneshot_timer")
+        )
+
+    def _cancel_due_timer(self):
+        w, self._due_timer = self._due_timer, None
+        if w is not None:
+            try:
+                self.adapter.stop_timer(w)
+            except Exception as e:
+                logger.debug("stop_timer failed: %r", e)
+
+    def _arm_due_timer(self):
+        self._cancel_due_timer()
+        if (not self._due_dispatch_enabled() or not self.quiescence_inflight
+                or self.failed_reason):
+            return
+        nxt = self._next_event_time()
+        if nxt is None:
+            return
+        ftc = self.faketime_controller
+        delay = ftc.target_time(nxt) - ftc.current_effective_time()
+        self._due_timer = self.adapter.start_oneshot_timer(max(0.0, delay), self._due_timer_cb)
+
+    def _due_timer_cb(self):
+        # Keep the firing watcher alive until its callback returns.
+        self._spent_due_timer, self._due_timer = self._due_timer, None
+        if not self.quiescence_inflight or self.failed_reason:
+            return
+        ftc = self.faketime_controller
+        now = ftc.current_effective_time()
+        while not self.failed_reason:
+            nxt = self._next_event_time()
+            if nxt is None or ftc.target_time(nxt) > now + ftc.tolerance:
+                break
+            self._dispatch_due_bucket()
+        self._arm_due_timer()
+
+    def _dispatch_due_bucket(self):
+        self.current_time, events_at_time = next(self.event_list)
+        expect = self.step_expect.pop(self.current_time, None) or {"submits": 0, "finishes": 0}
+        # Tell the jobtap before acting, so the finishes and submits this bucket
+        # causes are counted against the probe that is already in flight.
+        if self._bump_epoch_for_expect(expect):
+            self._add_pending_quiescent_expect(expect)
+            self._flush_pending_quiescent_expect()
+        with self.telemetry.span(
+            "simulation.due_bucket",
+            sim_time=self.current_time,
+            event_count=len(events_at_time),
+            time_step=self.time_step,
+        ):
+            for cb in events_at_time:
+                try:
+                    cb()
+                except Exception as e:
+                    kind = getattr(cb, "_ev_kind", "other")
+                    trace_idx = getattr(cb, "_ev_trace_idx", None)
+                    self._fail(
+                        "Event callback failed at sim_time={} kind={} trace_idx={}: {}"
+                        .format(self.current_time, kind, trace_idx, e)
+                    )
+                    raise
+        self._drain_pending_submits()
+        self.time_step += 1
+        self.due_buckets_dispatched += 1
+        logger.debug("Delivered due bucket at sim_time=%s while waiting for quiescence",
+                     self.current_time)
 
     def quiescent_cb(self, reply_epoch, bucket_time, span_id=None):
         '''
@@ -1579,6 +1683,7 @@ class Simulation(object):
             )
             if not self.failed_reason:
                 self._send_quiescence_probe()
+                self._arm_due_timer()
             return
         self.last_quiescent_epoch = reply_epoch
         self.job_manager_quiescent = True

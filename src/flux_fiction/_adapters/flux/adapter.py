@@ -77,6 +77,14 @@ class FluxAdapter:
         w.start()
         return w
 
+    def start_oneshot_timer(self, delay_s, callback):
+        """One-shot reactor timer firing after delay_s seconds; returns the watcher."""
+        w = self._handle.timer_watcher_create(
+            max(0.0, float(delay_s)), lambda *_a, **_k: callback(), repeat=0.0
+        )
+        w.start()
+        return w
+
     def stop_timer(self, watcher):
         watcher.stop()
         watcher.destroy()

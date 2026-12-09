@@ -253,6 +253,7 @@ def write_run_contract(
             "clock_mode": cfg.get("clock_mode", "quiescence"),
             "clock_rate": cfg.get("clock_rate"),
             "disable_gate3": bool(cfg.get("disable_gate3", False)) or env.get("FF_DISABLE_GATE3") == "1",
+            "dispatch_due_events": bool(cfg.get("dispatch_due_events", True)),
             "omit_core_resources": cfg.get("omit_core_resources", False),
             "exclusive": cfg.get("exclusive"),
             "async_submit": cfg.get("async_submit"),

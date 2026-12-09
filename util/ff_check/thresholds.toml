@@ -92,9 +92,12 @@ allow_dftracer_submit_reference = false
 max_violations = 0
 clocks = ["ff", "flux_eventlog"]
 
-[replays]  # per experiment (ff_replays.py / ff_check_batch.py): FCFS identical, backfill reports spread
-# Largest per-job wait (START - SUBMIT) spread across FCFS replays that still counts as identical.
-# Observed-start mode adds real-time jitter (C3: <= 0.038 s per run), so two replays can differ by ~0.08 s.
-fcfs_max_spread_s = 0.5
+[replays]  # per experiment (ff_replays.py / ff_check_batch.py): FCFS same order + bounded drift, backfill reports spread
+# FCFS replays must allocate jobs in the same order. Emulated time includes the
+# scheduler's real compute time (events are delivered when their time arrives,
+# as on a real system), so per-job waits (START - SUBMIT) may drift; this is the
+# largest drift across replays that still passes.
+fcfs_require_same_order = true
+fcfs_max_spread_s = 1.0
 # Jobs whose spread exceeds this are counted as "differ" in the report.
 tie_tol_s = 0.5

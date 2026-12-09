@@ -493,3 +493,36 @@ def test_replays_different_policies_not_grouped(tmp_path, spec):
     b = _replay(tmp_path, spec, "b", "easy")
     gs = ff_replays.compare([a, b], CFG)
     assert sorted(g["status"] for g in gs) == ["single", "single"]
+
+
+def _shift_job(spec, k, dt):
+    j = spec["jobs"][k]
+    j["start"] += dt
+    j["finish"] += dt
+    for key in ("alloc", "start", "finish", "release", "free", "clean"):
+        j["flux"][key] += dt
+
+
+def test_replays_fcfs_small_drift_same_order_passes(tmp_path, spec):
+    import copy
+    a = _replay(tmp_path, spec, "a", "fcfs")
+    s = copy.deepcopy(spec)
+    _shift_job(s, 3, 0.8)                        # drift under 1 s, order unchanged
+    b = _replay(tmp_path, s, "b", "fcfs")
+    (g,) = ff_replays.compare([a, b], CFG)
+    assert g["status"] == "pass" and g["order_mismatch"] is None
+    assert g["max_wait_spread_s"] == pytest.approx(0.8)
+
+
+def test_replays_fcfs_order_change_fails_even_with_small_drift(tmp_path, spec):
+    import copy
+    base = copy.deepcopy(spec)
+    _shift_job(base, 0, 0.7)                     # job 0 allocates 0.3 s before job 1
+    a = _replay(tmp_path, base, "a", "fcfs")
+    s = copy.deepcopy(base)
+    _shift_job(s, 0, 0.5)                        # ...and 0.2 s after it in this replay
+    b = _replay(tmp_path, s, "b", "fcfs")
+    (g,) = ff_replays.compare([a, b], CFG)
+    assert g["status"] == "fail" and g["max_wait_spread_s"] == pytest.approx(0.5)
+    assert g["order_mismatch"]["position"] == 0
+    assert "scheduling order differs" in g["reason"]

@@ -185,6 +185,14 @@ class ExperimentConfig:
     # it. Ablation only. The FF_DISABLE_GATE3=1 environment variable, read by
     # the jobtap plugin, has the same effect.
     disable_gate3: bool = False
+    # Quiescence mode only. True (default): while the emulator waits for the
+    # quiescence gates, workload events (job completions, submissions) whose
+    # emulated time arrives are delivered on time, as a real system's job
+    # timers would fire, instead of waiting for the gates to pass. Emulated
+    # time still jumps only over idle periods. False: the original behavior,
+    # one event bucket per quiescence reply (events falling due during a slow
+    # scheduling loop reach Flux late). Needs faketime.
+    dispatch_due_events: bool = True
     # Name of a staged Fluxion build to load, resolved against
     # FLUX_FICTION_FLUXION_STAGE_ROOT at module-reload time. Set per task by the
     # ensemble launcher so one campaign can run a DIFFERENT Fluxion build per
@@ -266,6 +274,7 @@ class ExperimentConfigModel(BaseModel):
     clock_rate: float = Field(default=1.0, gt=0)
     clock_tick_s: float = Field(default=0.01, gt=0)
     disable_gate3: bool = False
+    dispatch_due_events: bool = True
     # Name of a staged Fluxion build to load, resolved against
     # FLUX_FICTION_FLUXION_STAGE_ROOT at module-reload time. Set per task by the
     # ensemble launcher so one campaign can run a DIFFERENT Fluxion build per

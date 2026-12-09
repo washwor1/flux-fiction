@@ -12,8 +12,11 @@ Per group, each job (by trace_idx) gets its wait = START - SUBMIT in every run;
 the job's spread is max - min across runs. Reported: max spread, jobs whose
 spread exceeds ``[replays] tie_tol_s``, mean wait and makespan per run.
 
-  * FCFS ("fcfs" policy): status ``pass`` when max spread <= ``fcfs_max_spread_s``,
-    else ``fail`` (FCFS has no backfill, so replays should not diverge).
+  * FCFS ("fcfs" policy): status ``pass`` when every replay schedules the jobs in
+    the same order (Flux alloc order; start order if alloc is missing) and the max
+    wait spread is <= ``fcfs_max_spread_s``, else ``fail``. Emulated time includes
+    the scheduler's real compute time, so waits may drift slightly between
+    replays; the order may not.
   * backfilling policies: status ``report`` -- spread is a measurement, not a defect.
   * a group with one run: status ``single`` (nothing to compare).
 """
@@ -57,6 +60,8 @@ def experiment_key(run):
         ("clock_mode", str(pc.get("clock_mode") or _cfg_get(run, "clock_mode") or "quiescence")),
         ("clock_rate", str(pc.get("clock_rate") or _cfg_get(run, "clock_rate"))),
         ("disable_gate3", str(bool(pc.get("disable_gate3") or _cfg_get(run, "disable_gate3")))),
+        # runs from before the option existed dispatched one bucket per reply (= False)
+        ("dispatch_due_events", str(bool(pc.get("dispatch_due_events", False)))),
         ("omit_core_resources", str(bool(pc.get("omit_core_resources") or _cfg_get(run, "omit_core_resources")))),
         ("input", str(inp)),
     )
@@ -71,6 +76,30 @@ def _waits(run):
     return out
 
 
+def _order(run):
+    """trace_idx in the order the jobs were allocated (Flux alloc; else START)."""
+    rows = []
+    for jid, j in (run.jobs or {}).items():
+        if j["trace_idx"] is None:
+            continue
+        a = (run.flux or {}).get(jid, {}).get("alloc")
+        t = a if a is not None else j["start"]
+        if t is not None:
+            rows.append((t, j["trace_idx"]))
+    return [ti for _, ti in sorted(rows)]
+
+
+def _first_order_mismatch(orders):
+    ref = orders[0]
+    for k, o in enumerate(orders[1:], start=1):
+        for pos, (a, b) in enumerate(zip(ref, o)):
+            if a != b:
+                return {"run": k, "position": pos, "expected_trace_idx": a, "got_trace_idx": b}
+        if len(o) != len(ref):
+            return {"run": k, "position": min(len(o), len(ref)), "length_ref": len(ref), "length": len(o)}
+    return None
+
+
 def _makespan(run):
     js = [j for j in (run.jobs or {}).values() if j["submit"] is not None and j["finish"] is not None]
     if not js:
@@ -80,7 +109,8 @@ def _makespan(run):
 
 def compare(run_dirs, cfg):
     t = cfg.get("replays", {})
-    fcfs_tol = float(t.get("fcfs_max_spread_s", 0.5))
+    fcfs_tol = float(t.get("fcfs_max_spread_s", 1.0))
+    same_order = bool(t.get("fcfs_require_same_order", True))
     tie = float(t.get("tie_tol_s", 0.5))
     groups = {}
     for rd in run_dirs:
@@ -113,11 +143,18 @@ def compare(run_dirs, cfg):
         if ms:
             rec["mean_wait_range_s"] = [min(ms), max(ms)]
         if kd["queue_policy"].lower() == "fcfs":
-            bad = mx is None or mx > fcfs_tol or rec["jobs_missing_in_some_run"]
-            rec.update(status="fail" if bad else "pass",
-                       threshold={"fcfs_max_spread_s": fcfs_tol},
-                       reason=None if not bad else "FCFS replays diverge (max wait spread %s s, %d jobs missing)"
-                       % (rec["max_wait_spread_s"], rec["jobs_missing_in_some_run"]))
+            mismatch = _first_order_mismatch([_order(r) for r in runs]) if same_order else None
+            rec["order_mismatch"] = mismatch
+            why = []
+            if mismatch is not None:
+                why.append("scheduling order differs (first at position %s)" % mismatch["position"])
+            if mx is None or mx > fcfs_tol:
+                why.append("max wait spread %s s > %s s" % (rec["max_wait_spread_s"], fcfs_tol))
+            if rec["jobs_missing_in_some_run"]:
+                why.append("%d jobs missing in some run" % rec["jobs_missing_in_some_run"])
+            rec.update(status="fail" if why else "pass",
+                       threshold={"fcfs_max_spread_s": fcfs_tol, "fcfs_require_same_order": same_order},
+                       reason="; ".join(why) or None)
         else:
             rec.update(status="report", threshold={"tie_tol_s": tie},
                        reason="backfilling policy: spread is reported, not judged")
