@@ -67,10 +67,19 @@ def _run(cmd: list[str], env: dict[str, str] | None = None) -> str:
 
 def _git_commit(src_root: Path) -> dict[str, Any]:
     commit = _run(["git", "-C", str(src_root), "rev-parse", "HEAD"])
-    if not commit:
-        return {"commit": None, "dirty": None}
-    dirty = bool(_run(["git", "-C", str(src_root), "status", "--porcelain", "--untracked-files=no"]))
-    return {"commit": commit, "dirty": dirty}
+    if commit:
+        dirty = bool(_run(["git", "-C", str(src_root), "status", "--porcelain", "--untracked-files=no"]))
+        return {"commit": commit, "dirty": dirty, "commit_source": "git"}
+    # A `git archive` snapshot has no .git; campaigns run from one record the
+    # commit in a COMMIT file at the snapshot root (src_root or its parent).
+    # An archive cannot carry uncommitted changes, so it is clean.
+    for d in (src_root, src_root.parent):
+        f = d / "COMMIT"
+        if f.is_file():
+            text = f.read_text().strip()
+            if text:
+                return {"commit": text.split()[0], "dirty": False, "commit_source": str(f)}
+    return {"commit": None, "dirty": None, "commit_source": None}
 
 
 def _flux_versions(env: dict[str, str]) -> dict[str, str]:
