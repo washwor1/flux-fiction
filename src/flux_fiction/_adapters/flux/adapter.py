@@ -104,6 +104,52 @@ class FluxAdapter:
         self._watchers = None
         self._services = None
 
+    # A job whose sim-exec.start request is still held here is RUN in Flux, and
+    # only sim-exec can end it. When the engine stops early (wall budget, early
+    # finalize, failure) such jobs remain; once this process exits, nothing
+    # answers the job-manager's sim-exec.kill, so `flux start`'s cleanup
+    # (`flux cancel --all` then `flux queue idle`) waits forever and the broker
+    # never exits. Release them through the exec protocol instead: start (if
+    # not yet acknowledged), finish with SIGTERM's wait status, final release.
+    # Call this only after the outputs are written: the events it causes land
+    # in the job eventlogs.
+    RELEASE_WAIT_STATUS = 15  # wait status of a process killed by SIGTERM
+
+    def release_unfinished(self) -> int:
+        if self._handle is None:
+            return 0
+        released = 0
+        for jobid, msg in list(self._pending_start_msgs.items()):
+            if msg is None:
+                continue
+            try:
+                self._handle.respond(msg, payload={"id": jobid, "type": "start", "data": {}})
+                self._pending_complete_msgs[jobid] = msg
+            except Exception:
+                logger.exception("release_unfinished: start response failed for job %s", jobid)
+        self._pending_start_msgs.clear()
+        for jobid, msg in list(self._pending_complete_msgs.items()):
+            if msg is None:
+                continue
+            try:
+                self._handle.respond(
+                    msg,
+                    payload={"id": jobid, "type": "finish",
+                             "data": {"status": self.RELEASE_WAIT_STATUS}},
+                )
+                self._handle.respond(
+                    msg,
+                    payload={"id": jobid, "type": "release",
+                             "data": {"ranks": "all", "final": True}},
+                )
+                released += 1
+            except Exception:
+                logger.exception("release_unfinished: finish/release failed for job %s", jobid)
+        self._pending_complete_msgs.clear()
+        if released:
+            logger.warning("Released %d job(s) still held by sim-exec so Flux can shut down", released)
+        return released
+
     #TODO See if I can use this with the exec module? Then again it might be good to have a standard interface from Flux to engine and then from engine to the exec system. 
 
     def install_resources(self, cfg):

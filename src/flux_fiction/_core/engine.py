@@ -137,6 +137,20 @@ def run(
     *,
     status: RunStatusWriter | None = None,
 ) -> EngineResult:
+    """Core entrypoint: see _run. Whatever way the run ends, jobs that sim-exec
+    still holds are released afterwards so the Flux instance can shut down."""
+    try:
+        return _run(config, adapter, status=status)
+    finally:
+        _release_unfinished(adapter)
+
+
+def _run(
+    config: object,
+    adapter: Adapter,
+    *,
+    status: RunStatusWriter | None = None,
+) -> EngineResult:
     """
     Core entrypoint. This will:
       - init Flux adapter
@@ -438,6 +452,23 @@ def _close_adapter(adapter):
         adapter.close()
     except Exception:
         logger.exception("Error tearing down adapter after failure")
+    _release_unfinished(adapter)
+
+
+def _release_unfinished(adapter):
+    """End every job sim-exec still holds, so the broker can shut down.
+
+    Must run after the outputs are written (it adds finish/release events to
+    the job eventlogs). See FluxAdapter.release_unfinished.
+    """
+    release = getattr(adapter, "release_unfinished", None)
+    if release is None:
+        return 0
+    try:
+        return release()
+    except Exception:
+        logger.exception("Error releasing unfinished jobs")
+        return 0
 
 
 def _finalize_failure(simulation):
