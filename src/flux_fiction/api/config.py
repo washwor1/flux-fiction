@@ -200,6 +200,13 @@ class ExperimentConfig:
     # one event bucket per quiescence reply (events falling due during a slow
     # scheduling loop reach Flux late). Needs faketime.
     dispatch_due_events: bool = True
+    # Shared libfaketime clock only. True: the faked wall clock is pinned at the
+    # current emulated time and moves only when the emulator advances it, so
+    # Flux and Fluxion see emulated time exactly however long scheduling takes
+    # (an infinitely fast scheduler). Monotonic time stays real, so Flux's
+    # timers keep working. Implies dispatch_due_events = false (nothing falls
+    # due while the clock is frozen). Needs the frozen-clock libfaketime build.
+    faketime_frozen: bool = False
     # Name of a staged Fluxion build to load, resolved against
     # FLUX_FICTION_FLUXION_STAGE_ROOT at module-reload time. Set per task by the
     # ensemble launcher so one campaign can run a DIFFERENT Fluxion build per
@@ -283,6 +290,7 @@ class ExperimentConfigModel(BaseModel):
     clock_tick_s: float = Field(default=0.01, gt=0)
     disable_gate3: bool = False
     dispatch_due_events: bool = True
+    faketime_frozen: bool = False
     # Name of a staged Fluxion build to load, resolved against
     # FLUX_FICTION_FLUXION_STAGE_ROOT at module-reload time. Set per task by the
     # ensemble launcher so one campaign can run a DIFFERENT Fluxion build per
@@ -456,6 +464,7 @@ def from_toml(args: dict) -> ExperimentConfig:
         "faketime_seed",
         "faketime_tolerance",
         "faketime_near_event_threshold",
+        "faketime_frozen",
         "quiescent_accumulation_window",
         "account_system_latency",
         "start_time_source",

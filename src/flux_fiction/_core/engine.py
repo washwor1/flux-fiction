@@ -183,6 +183,7 @@ def _run(
             tolerance=config.faketime_tolerance,
             near_event_threshold=config.faketime_near_event_threshold,
             seed=config.faketime_seed,
+            frozen=getattr(config, "faketime_frozen", False),
         )
 
     #TODO describe_resources seems fragile. Look into what can break it and if it can work with heterogenenous resources. We could probably use flux for this instead of parsing the jgf/config
@@ -242,6 +243,7 @@ def _run(
         dispatch_due_events=getattr(config, "dispatch_due_events", True),
         lag_agnostic_rule=getattr(config, "lag_agnostic_rule", "nodes"),
         lag_agnostic_fcfs=_queue_policy(getattr(config, "config_json", None)) == "fcfs",
+        faketime_frozen=getattr(config, "faketime_frozen", False),
     )
 
     run_span_id = simulation.telemetry.start_span(
@@ -438,6 +440,7 @@ def _run(
         "last_quiescent_epoch": int(simulation.last_quiescent_epoch),
         "stale_quiescence_replies": int(simulation.stale_quiescence_replies),
         "dispatch_due_events": bool(simulation.dispatch_due_events),
+        "faketime_frozen": bool(simulation.faketime_frozen),
         "lag_agnostic_rule": (simulation.lag_agnostic_rule
                               if simulation.start_time_source == "lag_agnostic" else None),
         "lag_agnostic_fcfs_order": (bool(simulation.lag_agnostic_fcfs)
@@ -540,6 +543,7 @@ class Simulation(object):
             dispatch_due_events: bool = True,
             lag_agnostic_rule: str = "nodes",
             lag_agnostic_fcfs: bool = False,
+            faketime_frozen: bool = False,
     ):
         self.event_list = event_list
         self.job_map = job_map
@@ -644,7 +648,10 @@ class Simulation(object):
         self.disable_gate3 = bool(disable_gate3)
         # On-time delivery of workload events while a quiescence probe is in
         # flight (see _arm_due_timer).
-        self.dispatch_due_events = bool(dispatch_due_events)
+        # A frozen clock never reaches a later event by itself, so there is
+        # nothing to deliver on time: one bucket per quiescence reply.
+        self.faketime_frozen = bool(faketime_frozen)
+        self.dispatch_due_events = bool(dispatch_due_events) and not self.faketime_frozen
         self._due_timer = None
         self._spent_due_timer = None
         self.due_buckets_dispatched = 0

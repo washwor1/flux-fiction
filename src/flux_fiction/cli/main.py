@@ -53,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--faketime_timestamp_file", "--faketime-timestamp-file", dest="faketime_timestamp_file", type=str, default=None, help="Enable libfaketime integration using this FAKETIME_TIMESTAMP_FILE path.")
     parser.add_argument("--faketime_initial_epoch", "--faketime-initial-epoch", dest="faketime_initial_epoch", type=float, default=None, help="Fake Unix timestamp corresponding to simulation time zero.")
     parser.add_argument("--faketime_tolerance", "--faketime-tolerance", dest="faketime_tolerance", type=float, default=None, help="Slack in seconds before treating fake time as already at or past a target.")
+    parser.add_argument("--faketime_frozen", "--faketime-frozen", dest="faketime_frozen", action="store_true", default=None, help="Pin the shared faked clock at emulated time between advances (needs the frozen-clock libfaketime build).")
     parser.add_argument("--faketime_near_event_threshold", "--faketime-near-event-threshold", dest="faketime_near_event_threshold", type=float, default=None, help="If the next event is this many seconds or less away in fake time, wait naturally instead of jumping.")
     parser.add_argument("--faketime_seed", "--faketime-seed", dest="faketime_seed", action="store_true", default=None, help="Seed the faketime timestamp file at startup.")
     parser.add_argument("--faketime_no_seed", "--faketime-no-seed", dest="faketime_seed", action="store_false", help="Do not seed the faketime timestamp file at startup; require an existing relative offset.")

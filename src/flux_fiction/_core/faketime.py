@@ -51,12 +51,29 @@ class _CtypesSharedClock:
                 f"shared libfaketime clock requested, but unavailable: {detail}"
             )
         self._set_realtime = set_realtime
+        try:
+            self._set_frozen = process.faketime_set_realtime_frozen_ns
+            self._set_frozen.argtypes = [ctypes.c_int64, ctypes.c_int]
+            self._set_frozen.restype = ctypes.c_int
+        except AttributeError:
+            self._set_frozen = None
 
     def set_realtime_ns(self, target_ns: int) -> None:
         if self._set_realtime(int(target_ns)) != 0:
             error = ctypes.get_errno()
             detail = os.strerror(error) if error else "unknown libfaketime error"
             raise RuntimeError(f"could not update shared libfaketime clock: {detail}")
+
+    def set_frozen_ns(self, target_ns: int) -> None:
+        if self._set_frozen is None:
+            raise RuntimeError(
+                "faketime_frozen requested, but the preloaded libfaketime does not "
+                "export faketime_set_realtime_frozen_ns (needs the frozen-clock build)"
+            )
+        if self._set_frozen(int(target_ns), 1) != 0:
+            error = ctypes.get_errno()
+            detail = os.strerror(error) if error else "unknown libfaketime error"
+            raise RuntimeError(f"could not freeze shared libfaketime clock: {detail}")
 
 
 def _load_shared_clock() -> _CtypesSharedClock:
@@ -155,6 +172,11 @@ class FakeTimeController:
     clock forward to the requested simulation time. If scheduler or startup work
     has already allowed fake time to drift past that target, the controller
     leaves time alone; Flux rejects job submissions after a backward clock step.
+
+    ``frozen=True`` (shared clock only) pins the clock at each target instead:
+    between advances CLOCK_REALTIME does not move at all, so Flux and Fluxion
+    see exactly the emulated time however long they take (monotonic clocks,
+    and so Flux's timers, stay real). It never waits and never overruns.
     """
 
     def __init__(
@@ -169,6 +191,8 @@ class FakeTimeController:
         seed: bool = True,
         shared_clock: Optional[bool] = None,
         shared_clock_setter: Optional[Callable[[int], None]] = None,
+        frozen: bool = False,
+        frozen_setter: Optional[Callable[[int], None]] = None,
     ) -> None:
         self.timestamp_file = Path(timestamp_file)
         self.initial_epoch = float(initial_epoch or 0.0)
@@ -183,12 +207,25 @@ class FakeTimeController:
             else bool(shared_clock)
         )
         self._set_shared_realtime: Optional[Callable[[int], None]] = None
+        self.frozen = bool(frozen)
+        self._set_frozen: Optional[Callable[[int], None]] = None
+        self._frozen_at: Optional[float] = None
+        if self.frozen and not self.shared_clock:
+            raise ValueError("faketime_frozen needs the shared libfaketime clock (FAKETIME_SHARED_CLOCK=1)")
 
         if self.shared_clock:
+            clock = None
             if shared_clock_setter is not None:
                 self._set_shared_realtime = shared_clock_setter
             else:
-                self._set_shared_realtime = _load_shared_clock().set_realtime_ns
+                clock = _load_shared_clock()
+                self._set_shared_realtime = clock.set_realtime_ns
+            if self.frozen:
+                if frozen_setter is not None:
+                    self._set_frozen = frozen_setter
+                else:
+                    clock = clock or _load_shared_clock()
+                    self._set_frozen = clock.set_frozen_ns
 
         if seed:
             self.seed(0.0)
@@ -219,6 +256,12 @@ class FakeTimeController:
             except Exception as e:
                 logger.debug("Failed to log faketime_seed event: %s", e)
         target = self.target_time(simulation_time)
+        if self.frozen:
+            assert self._set_frozen is not None
+            self._set_frozen(self.target_time_ns(simulation_time))
+            self._frozen_at = target
+            logger.info("Seeded and froze shared faketime clock at target=%0.9f", target)
+            return FakeTimeDecision("seeded", target, target, 0.0)
         if self.shared_clock:
             assert self._set_shared_realtime is not None
             self._set_shared_realtime(self.target_time_ns(simulation_time))
@@ -264,6 +307,8 @@ class FakeTimeController:
             except Exception as e:
                 logger.debug("Failed to log faketime_advance event: %s", e)
         target = self.target_time(simulation_time)
+        if self.frozen:
+            return self._advance_frozen(simulation_time, target)
         effective = self.current_effective_time()
 
         remaining = target - effective
@@ -322,6 +367,17 @@ class FakeTimeController:
             effective,
         )
         return FakeTimeDecision("jumped", target, target, offset)
+
+    def _advance_frozen(self, simulation_time: float, target: float) -> FakeTimeDecision:
+        # The clock only moves here, so it is exactly the last pinned target.
+        # The first pin may step back over free-running startup time; nothing
+        # has been submitted yet then.
+        assert self._set_frozen is not None
+        if self._frozen_at is not None and target <= self._frozen_at + self.tolerance:
+            return FakeTimeDecision("already", target, self._frozen_at, 0.0)
+        self._set_frozen(self.target_time_ns(simulation_time))
+        self._frozen_at = target
+        return FakeTimeDecision("jumped", target, target, 0.0)
 
     def _read_offset(self) -> float:
         try:

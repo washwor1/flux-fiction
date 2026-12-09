@@ -314,3 +314,61 @@ def test_start_time_source_rejects_unknown_value(tmp_path):
             output_dir=str(tmp_path) + "/",
             start_time_source="wall",
         )
+
+
+# ---------------------------------------------------------------- frozen clock
+def _frozen(tmp_path, fake_clock, **kw):
+    pins, runs = [], []
+    kw.setdefault("seed", True)
+    c = FakeTimeController(
+        tmp_path / "unused",
+        initial_epoch=100.0,
+        fake_time=fake_clock,
+        shared_clock=True,
+        shared_clock_setter=runs.append,
+        frozen=True,
+        frozen_setter=pins.append,
+        near_event_threshold=1.0,   # must be ignored: a frozen clock never gets there
+        **kw,
+    )
+    return c, pins, runs
+
+
+def test_frozen_seed_pins_the_clock(tmp_path):
+    _, pins, runs = _frozen(tmp_path, ManualClock(100.0))
+    assert pins == [100_000_000_000] and runs == []
+
+
+def test_frozen_never_waits_and_pins_every_advance(tmp_path):
+    c, pins, runs = _frozen(tmp_path, ManualClock(100.0))
+    d = c.advance_to(0.5)                      # within near_event_threshold: would wait if running
+    assert d.action == "jumped" and pins[-1] == 100_500_000_000
+    assert c.advance_to(0.5).action == "already" and len(pins) == 2
+    assert c.advance_to(30.0).action == "jumped" and pins[-1] == 130_000_000_000
+    assert runs == []
+
+
+def test_frozen_ignores_free_running_startup(tmp_path):
+    # Without seeding the page ran freely during startup (here to 150);
+    # the first pin steps back to the first event, before any submit.
+    c, pins, _ = _frozen(tmp_path, ManualClock(150.0), seed=False)
+    assert pins == []
+    d = c.advance_to(2.0)
+    assert d.action == "jumped" and pins == [102_000_000_000]
+
+
+def test_frozen_needs_shared_clock(tmp_path):
+    with pytest.raises(ValueError, match="shared"):
+        FakeTimeController(tmp_path / "stamp", frozen=True, seed=False)
+
+
+def test_frozen_disables_due_dispatch():
+    sim = Simulation(_NoKvsAdapter(), events.EventList(), {}, faketime_frozen=True)
+    assert sim.faketime_frozen is True and sim.dispatch_due_events is False
+    sim = Simulation(_NoKvsAdapter(), events.EventList(), {})
+    assert sim.dispatch_due_events is True
+
+
+class _NoKvsAdapter:
+    def get_kvs_stats(self):
+        return {"dbfile_size": 0, "object_count": 0}
