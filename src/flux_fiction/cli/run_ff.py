@@ -122,6 +122,26 @@ def write_flux_fiction_toml(path: Path, data: dict[str, Any]) -> None:
     path.write_text("\n".join(lines) + "\n")
 
 
+def pmi_pass_fds(env: dict[str, str]) -> tuple[int, ...]:
+    """Descriptors the replica's ``flux start`` must inherit.
+
+    Under managed flux launch the replica is a ``flux run`` task, so its
+    broker bootstraps over PMI from the job shell via ``PMI_FD``. Popen closes
+    every other descriptor by default, which leaves ``PMI_FD`` naming a closed
+    fd. flux-core 0.86 tolerated that; 0.91 under libfaketime does not
+    ("bootstrap: simple: initialize: operation failed"). Keep it open.
+    """
+    value = env.get("PMI_FD")
+    if value is None:
+        return ()
+    try:
+        fd = int(value)
+        os.fstat(fd)
+    except (ValueError, OSError):
+        return ()
+    return (fd,)
+
+
 def drop_faketime_env(env: dict[str, str]) -> dict[str, str]:
     cleaned = dict(env)
     for key in list(cleaned):
@@ -1197,6 +1217,7 @@ def main() -> int:
                     text=True,
                     errors="replace",
                     start_new_session=True,
+                    pass_fds=pmi_pass_fds(env),
                 )
                 if not args.no_broker_log_file:
                     broker_watch = threading.Thread(
