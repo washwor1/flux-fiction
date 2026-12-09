@@ -173,6 +173,18 @@ class ExperimentConfig:
     # child in the generated jobspec.  This is useful for isolating how a
     # scheduler handles node-only requests from CPU-constrained requests.
     omit_core_resources: bool = False
+    # Time advancement. "quiescence" (default): emulated time jumps to the next
+    # workload event only after the four quiescence gates pass. "fixed_rate":
+    # gates off; emulated time advances at clock_rate x real time, re-pinned
+    # every clock_tick_s real seconds (the fixed-rate baseline of the paper).
+    clock_mode: str = "quiescence"
+    clock_rate: float = 1.0
+    clock_tick_s: float = 0.01
+    # Disable quiescence Gate 3 (alloc -> Sim Exec start registration): time
+    # may then jump after Fluxion allocates a job and before Sim Exec registers
+    # it. Ablation only. The FF_DISABLE_GATE3=1 environment variable, read by
+    # the jobtap plugin, has the same effect.
+    disable_gate3: bool = False
     # Name of a staged Fluxion build to load, resolved against
     # FLUX_FICTION_FLUXION_STAGE_ROOT at module-reload time. Set per task by the
     # ensemble launcher so one campaign can run a DIFFERENT Fluxion build per
@@ -236,7 +248,10 @@ class ExperimentConfigModel(BaseModel):
     status_file: Optional[str] = None
     summary_file: Optional[str] = None
 
-    exclusive: bool = False
+    # None = not set: resolves to True when omit_core_resources is set (a
+    # node-only request without exclusivity lets Fluxion place several jobs on
+    # one node, i.e. over-allocate), else False.
+    exclusive: Optional[bool] = None
     quiet: bool = False
 
     backend: Optional[str] = "flux"
@@ -247,6 +262,10 @@ class ExperimentConfigModel(BaseModel):
     rabbit_storage_emit_dw: bool = False
     rabbit_storage_name: str = "rabbit"
     omit_core_resources: bool = False
+    clock_mode: Literal["quiescence", "fixed_rate"] = "quiescence"
+    clock_rate: float = Field(default=1.0, gt=0)
+    clock_tick_s: float = Field(default=0.01, gt=0)
+    disable_gate3: bool = False
     # Name of a staged Fluxion build to load, resolved against
     # FLUX_FICTION_FLUXION_STAGE_ROOT at module-reload time. Set per task by the
     # ensemble launcher so one campaign can run a DIFFERENT Fluxion build per
@@ -295,6 +314,8 @@ class ExperimentConfigModel(BaseModel):
                 raise ValueError("Backend must be set to either flux or mock.")
             if self.output_dir[-1] != '/':
                 self.output_dir = self.output_dir + '/'
+            self.exclusive = _resolve_exclusive(self.omit_core_resources, self.exclusive)
+            _check_clock_mode(self.clock_mode, self.batch_job_starts, self.disable_gate3)
             return self
     else:
         @root_validator(skip_on_failure=True)
@@ -308,7 +329,43 @@ class ExperimentConfigModel(BaseModel):
             output_dir = values.get("output_dir")
             if output_dir and output_dir[-1] != '/':
                 values["output_dir"] = output_dir + '/'
+            values["exclusive"] = _resolve_exclusive(
+                values.get("omit_core_resources", False), values.get("exclusive"))
+            _check_clock_mode(values.get("clock_mode", "quiescence"),
+                              values.get("batch_job_starts", True),
+                              values.get("disable_gate3", False))
             return values
+
+def _resolve_exclusive(omit_core_resources, exclusive):
+    """No-Core jobspecs must be node-exclusive.
+
+    Without cores in the request, a non-exclusive node request does not
+    consume the node, so Fluxion can place several jobs on one node and the
+    run over-allocates (busy nodes exceed the graph). Decided 2026-11-04:
+    every No-Core configuration runs with exclusive = true.
+    """
+    if omit_core_resources:
+        if exclusive is False:
+            raise ValueError(
+                "omit_core_resources = true requires exclusive = true "
+                "(node-only requests without exclusivity over-allocate nodes)."
+            )
+        return True
+    return bool(exclusive)
+
+
+def _check_clock_mode(clock_mode, batch_job_starts, disable_gate3=False):
+    if disable_gate3 and batch_job_starts:
+        raise ValueError(
+            "disable_gate3 needs batch_job_starts = false: batched starts are "
+            "flushed by the quiescence probe, so without Gate 3 they would never start."
+        )
+    if clock_mode == "fixed_rate" and batch_job_starts:
+        raise ValueError(
+            "clock_mode = \"fixed_rate\" needs batch_job_starts = false: batched "
+            "starts are released by the quiescence gates, which fixed-rate mode turns off."
+        )
+
 
 def _to_dataclass(data: dict) -> ExperimentConfig:
     try:
