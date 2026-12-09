@@ -394,6 +394,30 @@ def test_c12_fail(tmp_path, spec):
     assert r["status"] == "fail" and r["measured"]["peak_busy_nodes"] == 3
 
 
+def test_c12_fail_double_booked_node_under_graph_size(tmp_path, spec):
+    # job 3 lands on node 0 while job 0 holds it: busy count stays <= 4, but a node is shared
+    spec["jobs"][3]["nodes"] = ["0"]
+    r = check(make_old(tmp_path, spec))["C12"]
+    assert r["measured"]["peak_busy_nodes"] <= 4
+    assert r["status"] == "fail"
+    assert spec["jobs"][3]["jobid"] in r["offending_job_ids"]
+    for clk in ("ff", "flux_eventlog"):
+        assert r["subchecks"][clk]["measured"]["node_count_source"] == "allocated nodelist"
+
+
+def test_c12_counts_allocated_not_requested_nodes(tmp_path, spec):
+    spec["nnodes"] = 3
+    spec["jobs"][1]["nodes"] = []                # no nodelist anywhere -> requested counts (peak 3)
+    for j in spec["jobs"]:
+        j["nodes"] = []
+    assert check(make_old(tmp_path / "a", spec))["C12"]["status"] == "pass"
+    spec2 = base_spec()
+    spec2["nnodes"] = 3
+    spec2["jobs"][2]["nodes"] = ["0", "1", "3", "4"]   # asked for 3, given 4: peak 4 > 3
+    r = check(make_old(tmp_path / "b", spec2))["C12"]
+    assert r["status"] == "fail" and r["measured"]["peak_busy_nodes"] == 4
+
+
 def test_c12_not_evaluable_without_graph_size(tmp_path, spec):
     run = make_old(tmp_path, spec)
     cfgp = run / "child" / "launch_config.toml"

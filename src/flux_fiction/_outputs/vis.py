@@ -236,6 +236,12 @@ def _allocated_counts_from_r(r_obj) -> dict[str, float]:
         children = item.get("children", {}) or {}
         for resource_type, ids in children.items():
             counts[str(resource_type)] += rank_count * _idset_count(ids)
+    if not r_lite:
+        # jgf / jgf_shorthand match formats write R as JGF with no execution
+        # section. Count only node vertices: jgf_shorthand omits the children
+        # of exclusively allocated vertices, so other counts would be short.
+        from flux_fiction._adapters.flux.stats import nodes_from_R
+        counts["node"] = len(nodes_from_R(r_obj))
     return {key: float(value) for key, value in counts.items() if value > 0}
 
 
@@ -248,7 +254,7 @@ def _jobspec_resource_counts(jobspec: dict[str, Any]) -> dict[str, float]:
         total = multiplier * count
         children = resource.get("with") or []
 
-        if resource_type == "node":
+        if resource_type == "node" and children:
             counts["node"] += total
 
         if children:

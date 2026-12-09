@@ -45,7 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.1"
+VERSION = "0.2"
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE / "thresholds.toml"
 CRITERIA = ["C%d" % i for i in range(1, 13)]
@@ -1326,7 +1326,8 @@ def _busy(run, start_get, end_get, cap_nodes):
     ev = []
     for jid, j in run.jobs.items():
         s, e = start_get(jid, j), end_get(jid, j)
-        n = j["nnodes"] if j["nnodes"] is not None else (len(j["nodes"]) if j["nodes"] else None)
+        # allocated nodes when recorded; the requested count otherwise
+        n = len(j["nodes"]) if j["nodes"] else j["nnodes"]
         if s is None or n is None:
             continue
         if e is None:
@@ -1346,6 +1347,19 @@ def _busy(run, start_get, end_get, cap_nodes):
         if busy > peak:
             peak, peak_t = busy, t_
     return peak, peak_t, over, len(ev) // 2
+
+
+def _double_booked(run, start_get, end_get):
+    """Jobs that start on a node an earlier job still holds."""
+    out = []
+    for L in _node_intervals(run, start_get, end_get).values():
+        held_until, holder = -math.inf, None
+        for s, e, jid in L:
+            if s < held_until and jid != holder and jid not in out:
+                out.append(jid)
+            if e > held_until:
+                held_until, holder = e, jid
+    return out
 
 
 def c12(run, cfg, cap):
@@ -1370,9 +1384,21 @@ def c12(run, cfg, cap):
             peak, pt, over, nj = _busy(run, lambda i, j: _flux(run, i, "alloc"), lambda i, j: _flux(run, i, "free"), n)
         else:
             continue
-        subs[clk] = sub(PASS if len(over) <= t["max_violations"] else FAIL,
-                        {"peak_busy_nodes": peak, "peak_at": rnd(pt), "starts_exceeding_graph": len(over), "jobs": nj},
-                        None, over, cap=cap)
+        measured = {"peak_busy_nodes": peak, "peak_at": rnd(pt), "starts_exceeding_graph": len(over), "jobs": nj}
+        bad = list(over)
+        if _have_nodes(run):
+            if clk == "ff":
+                dbl = _double_booked(run, lambda i, j: j["start"], lambda i, j: j["finish"])
+            else:
+                dbl = _double_booked(run, lambda i, j: _flux(run, i, "alloc"), lambda i, j: _flux(run, i, "free"))
+            measured["node_count_source"] = "allocated nodelist"
+            measured["jobs_on_a_busy_node"] = len(dbl)
+            bad += [j for j in dbl if j not in over]
+        else:
+            # Requested counts still catch two jobs sharing a node (the sum
+            # exceeds the graph); they miss a job given more nodes than asked.
+            measured["node_count_source"] = "requested nnodes (no nodelist recorded)"
+        subs[clk] = sub(PASS if len(bad) <= t["max_violations"] else FAIL, measured, None, bad, cap=cap)
     peaks = [s["measured"]["peak_busy_nodes"] for s in subs.values() if s.get("measured")]
     extra = {}
     log = first_existing(run.child / "emu.log")

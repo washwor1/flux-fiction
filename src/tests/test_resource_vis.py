@@ -222,4 +222,4 @@ def test_job_resource_rows_falls_back_when_diagnostics_fail():
         node_exclusive=False,
     )
 
-    assert rows[0]["resources"]["node"] == 4.0
+    assert rows[0]["resources"]["node"] == 2.0  # a leaf node is counted once

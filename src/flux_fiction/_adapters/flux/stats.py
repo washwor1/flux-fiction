@@ -83,6 +83,55 @@ def _expand_nodelist(nl: Union[str, Sequence[Union[str,int]]]) -> List[int]:
             out.append(int(m.group(1)) if m else int(part))
     return sorted(set(out))
 
+def _jgf_node_ids(graph) -> List[int]:
+    """Node indices of the node vertices in a JGF graph (a jgf/jgf_shorthand R).
+
+    A vertex is ``{"id": ..., "metadata": {...}}`` (Fluxion's writer) or flat.
+    Fluxion omits ``name`` when it equals basename+id, so the trailing digits
+    of ``name`` when present, otherwise ``id``, give the same index that
+    ``_expand_nodelist`` takes from a hostname.
+    """
+    out = set()
+    for v in (graph or {}).get("nodes", []) or []:
+        if not isinstance(v, dict):
+            continue
+        md = v.get("metadata") if isinstance(v.get("metadata"), dict) else v
+        if md.get("type") != "node":
+            continue
+        name = md.get("name")
+        m = re.search(r'(\d+)$', str(name)) if name else None
+        if m:
+            out.add(int(m.group(1)))
+        elif isinstance(md.get("id"), int):
+            out.add(md["id"])
+    return sorted(out)
+
+
+def nodes_from_R(r_obj) -> List[int]:
+    """Allocated node indices from a job's R: RV1 ``execution.nodelist``, or the
+    JGF in ``scheduling`` or at the top level. Fluxion's ``jgf``/``jgf_shorthand``
+    match formats write R as JGF only, with no ``execution`` section, so Flux's
+    job-list has no nodelist for those jobs."""
+    if isinstance(r_obj, (str, bytes)):
+        try:
+            r_obj = json.loads(r_obj)
+        except ValueError:
+            return []
+    if not isinstance(r_obj, dict):
+        return []
+    nl = (r_obj.get("execution") or {}).get("nodelist")
+    if nl:
+        # RV1 nodelist is a list of hostlist strings, e.g. ["node[4-5]"]
+        items = [nl] if isinstance(nl, str) else list(nl)
+        return sorted({n for item in items for n in _expand_nodelist(str(item))})
+    for graph in (r_obj.get("graph"), (r_obj.get("scheduling") or {}).get("graph")):
+        if isinstance(graph, dict):
+            nodes = _jgf_node_ids(graph)
+            if nodes:
+                return nodes
+    return []
+
+
 def flux_nodelist_by_id(flux_handle, jobid) -> List[int]:
     try:
         from flux.job.list import job_list_id, get_job
@@ -96,8 +145,16 @@ def flux_nodelist_by_id(flux_handle, jobid) -> List[int]:
         # Try unfiltered dict for inactive jobs 
         jd = get_job(flux_handle, int(jobid))
         if jd:
-            nl = jd.get("nodelist", "")
-            return _expand_nodelist(nl)
+            nodes = _expand_nodelist(jd.get("nodelist", ""))
+            if nodes:
+                return nodes
+    except Exception:
+        pass
+    # job-list has no nodelist when R carries no execution section (jgf formats)
+    try:
+        import flux.job
+        r = flux.job.job_kvs_lookup(flux_handle, int(jobid), keys=["R"])
+        return nodes_from_R((r or {}).get("R"))
     except Exception:
         pass
     return []
