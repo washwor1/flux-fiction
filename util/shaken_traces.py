@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = load_campaign_spec(args.spec)
     seeds = _parse_seeds(args.seeds, spec)
     base_rows = _base_rows(spec)
-    name = args.name or spec.name
+    name = args.name or spec.campaign.name
 
     with tempfile.TemporaryDirectory(prefix="shaken-") as tmp:
         tmpdir = Path(tmp)
