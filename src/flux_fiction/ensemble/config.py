@@ -250,6 +250,9 @@ class SubmissionSettings:
     #   "slurm" - sbatch/squeue/sacct/scancel (native Slurm clusters)
     #   "auto"  - slurm if there is no reachable Flux instance but sbatch exists
     backend: str = "flux"
+    # Bank (Flux system.bank / Slurm --account) charged for every batch.
+    # None leaves the site default in effect.
+    bank: str | None = None
 
 
 @dataclass(frozen=True)
@@ -743,5 +746,6 @@ def load_campaign_spec(path: str | os.PathLike[str]) -> CampaignSpec:
             queue_limits=_load_queue_limits(submission_data, queues),
             job_name_prefix=str(submission_data.get("job_name_prefix", "ffe")),
             backend=backend,
+            bank=(str(submission_data["bank"]) if submission_data.get("bank") else None),
         ),
     )

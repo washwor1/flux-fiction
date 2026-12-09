@@ -1163,6 +1163,7 @@ def _flux_python_submit_batch(
     output: Path,
     walltime_minutes: int,
     env: dict[str, str],
+    bank: str | None = None,
 ) -> str:
     script = r'''
 import json
@@ -1191,6 +1192,8 @@ jobspec = JobspecV1.from_command(
 )
 for key, value in payload.get("env", {}).items():
     jobspec.environment[str(key)] = str(value)
+if payload.get("bank"):
+    jobspec.setattr("system.bank", str(payload["bank"]))
 jobid = flux.job.submit(flux.Flux(), jobspec)
 print(json.dumps({"id": flux.job.id_encode(jobid)}, sort_keys=True))
 '''
@@ -1204,6 +1207,7 @@ print(json.dumps({"id": flux.job.id_encode(jobid)}, sort_keys=True))
         "walltime_seconds": max(1, int(walltime_minutes)) * 60,
         "cwd": str(Path.cwd()),
         "env": env,
+        "bank": bank,
     }
     fluxid = _flux_python_json(script, payload).get("id")
     if not fluxid:
@@ -1232,6 +1236,7 @@ def _slurm_submit_batch(
     output: Path,
     walltime_minutes: int,
     env: dict[str, str],
+    bank: str | None = None,
 ) -> str:
     """Submit one single-node Slurm job per batch (mirrors the Flux path).
 
@@ -1252,6 +1257,8 @@ def _slurm_submit_batch(
     ]
     if queue:
         cmd.append(f"--partition={queue}")
+    if bank:
+        cmd.append(f"--account={bank}")
     # Launch via srun rather than running the worker directly in the batch
     # script: rootless podman needs the per-task session srun sets up. A bare
     # sbatch --wrap has none, and podman fails to create its user namespace.
@@ -2317,7 +2324,7 @@ def _submit_batch(root: Path, spec: CampaignSpec, batch_id: str, queue: str, *, 
                 "DRY-RUN submit via flux-python:",
                 (
                     f"JobspecV1.from_command(['bash', {worker_script}, {root}, {batch_id}], "
-                    f"name={job_name}, queue={queue}, "
+                    f"name={job_name}, queue={queue}, bank={getattr(spec.submission, 'bank', None)}, "
                     f"walltime={spec.campaign.walltime_minutes}m, output={batch_root / 'batch.log'})"
                 ),
             )
@@ -2338,6 +2345,7 @@ def _submit_batch(root: Path, spec: CampaignSpec, batch_id: str, queue: str, *, 
             output=batch_root / "batch.log",
             walltime_minutes=spec.campaign.walltime_minutes,
             env=env,
+            bank=getattr(spec.submission, "bank", None),
         )
     except RuntimeError as exc:
         print(f"submit failed for {batch_id}: {exc}", file=sys.stderr)
