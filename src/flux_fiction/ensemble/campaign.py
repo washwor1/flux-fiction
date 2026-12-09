@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any
 
-from flux_fiction.ensemble.config import CampaignSpec
+from flux_fiction.ensemble.config import CampaignSpec, EnsembleConfigError
 from flux_fiction.ensemble.trace import (
     apply_rabbit_requests,
     apply_shake,
@@ -1534,6 +1534,82 @@ def _default_workspace_root() -> Path:
         if (parent / "container-installs").exists() or (parent / "flux-fiction-dev.tar").exists():
             return parent
     return current.parents[4]
+
+
+# worker_env settings the simulation reads inside the container.
+_CONTAINER_PATH_SETTINGS = (
+    "FAKETIME_LIB",
+    "FLUX_FICTION_JOBTAP_SO",
+    "FLUX_FICTION_SOURCE_ROOT",
+    "FLUX_FICTION_CONTAINER_PYTHONPATH",
+)
+
+
+def container_visibility_problems(spec, root, workspace_root, container_installs, worker_env=None) -> list[str]:
+    """Paths a container run reads that would not exist inside the container.
+
+    worker.sh bind-mounts only the workspace root and the campaign root at
+    their host paths (plus container-installs at /workspace/container-installs
+    and the node-only prefix). A file anywhere else -- or a symlink under a
+    mounted root that points out of it -- is missing in the container: the
+    batch then dies with ENOENT on the node, or, for container-installs/flux-core,
+    worker.sh silently falls back to the image's own flux-core. Fluxion
+    variant prefixes are staged by worker.sh on the host, so they are exempt.
+    """
+    roots = [Path(os.path.realpath(workspace_root)), Path(os.path.realpath(root))]
+
+    def visible(p: str) -> bool:
+        real = Path(os.path.realpath(p))
+        return any(real == r or r in real.parents for r in roots)
+
+    problems: list[str] = []
+    candidates = [("input.trace", spec.input.trace), ("flux.base_config", spec.flux.base_config),
+                  ("flux.base_config_json", spec.flux.base_config_json), ("flux.resource_file", spec.flux.resource_file)]
+    for name in _CONTAINER_PATH_SETTINGS:
+        for part in str((worker_env or {}).get(name) or "").split(":"):
+            candidates.append(("worker_env." + name, part))
+    for label, value in candidates:
+        if value and str(value).startswith("/") and not visible(str(value)):
+            problems.append("{} = {} (resolves to {})".format(label, value, os.path.realpath(str(value))))
+    core = Path(container_installs) / "flux-core"
+    if core.is_symlink():
+        target = Path(os.path.realpath(core))
+        ci = Path(os.path.realpath(container_installs))
+        if not (target == ci or ci in target.parents):
+            problems.append("{} is a symlink to {}, outside the container-installs mount; "
+                            "worker.sh would fall back to the image's flux-core".format(core, target))
+    return problems
+
+
+def preflight_container_paths(root: Path, spec: CampaignSpec) -> None:
+    """Refuse a container campaign whose inputs would not exist in the container.
+
+    Resolves the workspace root, container-installs and container PYTHONPATH
+    exactly as ensure_worker_script bakes them into worker.sh.
+    """
+    campaign = getattr(spec, "campaign", None)
+    runtime = str(getattr(campaign, "worker_runtime", "container") or "container")
+    if runtime not in ("container", "podman"):
+        return
+    worker_env = dict(getattr(campaign, "worker_env", None) or {})
+
+    def setting(name, default):
+        return os.environ.get(name) or worker_env.get(name) or str(default)
+
+    workspace_root = Path(setting("FLUX_FICTION_WORKSPACE_ROOT", _default_workspace_root())).resolve()
+    container_installs = Path(setting("FLUX_FICTION_CONTAINER_INSTALLS", workspace_root / "container-installs")).resolve()
+    pythonpath = setting("FLUX_FICTION_CONTAINER_PYTHONPATH", Path(__file__).resolve().parents[2])
+    problems = container_visibility_problems(
+        spec, root, workspace_root, container_installs,
+        dict(worker_env, FLUX_FICTION_CONTAINER_PYTHONPATH=pythonpath),
+    )
+    if problems:
+        raise EnsembleConfigError(
+            "these paths would not exist inside the worker container, which mounts only "
+            "the workspace root {} and the campaign root {} (set FLUX_FICTION_WORKSPACE_ROOT "
+            "or move the files):\n  ".format(workspace_root, Path(root).resolve())
+            + "\n  ".join(problems)
+        )
 
 
 def _worker_script_path(root: Path) -> Path:

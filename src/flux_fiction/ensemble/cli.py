@@ -8,6 +8,7 @@ import sys
 from urllib.parse import urlparse
 
 from flux_fiction.ensemble.campaign import (
+    preflight_container_paths,
     batches_path,
     campaign_root,
     copy_example_spec,
@@ -348,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "plan":
                 _print_plan(root, limit=args.limit)
                 return 0
+            if not getattr(args, "dry_run", False) and args.command in {"launch", "run"}:
+                preflight_container_paths(root, spec)
             if args.command == "launch":
                 return run_launcher(
                     root,
@@ -366,6 +369,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "resume":
             root = _root_from_resume_arg(args.root_or_state)
             spec = load_campaign_snapshot(root)
+            if not args.dry_run:
+                preflight_container_paths(root, spec)
             return run_launcher(
                 root,
                 spec,
