@@ -28,6 +28,7 @@ def dump_transitions_to_csv(simulation, filename, adapter: Adapter):
             "REAL_START":  f(job.real_start),
             "REAL_FINISH": f(job.real_finish),
             "FLUX_OBSERVED_START": f(job.flux_observed_start),
+            "REAL_START_MONO": f(getattr(job, "real_start_mono", None)),
             "NODELIST": ",".join(str(n) for n in nodes),
         })
 
@@ -40,6 +41,7 @@ def dump_transitions_to_csv(simulation, filename, adapter: Adapter):
                   "SUBMIT", "START", "FINISH",
                   "REAL_SUBMIT", "REAL_START", "REAL_FINISH",
                   "FLUX_OBSERVED_START",
+                  "REAL_START_MONO",
                   "NODELIST"]
     with open(filename, "w", newline="") as csvfile:
         w = csv.DictWriter(csvfile, fieldnames=fieldnames)

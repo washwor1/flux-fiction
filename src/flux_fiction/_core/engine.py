@@ -70,6 +70,26 @@ def _write_summary_file(path: str | None, payload: dict) -> None:
     )
 
 
+def _write_wall_time(output_dir, simulation) -> None:
+    if not output_dir or simulation.loop_t0 is None:
+        return
+    t1 = time.monotonic()
+    payload = {
+        "emulation_loop_wall_s": t1 - simulation.loop_t0,
+        "clock": "CLOCK_MONOTONIC (real; not faked)",
+        "from": "engine prime (first event)",
+        "to": "reactor exit",
+        "jobs_total": int(simulation.jobs_total),
+        "jobs_complete": int(simulation.num_complete),
+        "clock_mode": simulation.clock_mode,
+    }
+    try:
+        with open(f"{output_dir}wall_time.json", "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=1)
+    except OSError as e:
+        logger.warning("could not write wall_time.json: %s", e)
+
+
 def _collect_flux_module_stats(adapter: Adapter) -> dict[str, dict]:
     getter = getattr(adapter, "get_flux_module_stats", None)
     if getter is None:
@@ -243,6 +263,9 @@ def run(
     pbar = tqdm(total=len(jobs), desc="Jobs completed", unit="job", leave=True)
     simulation.progress = pbar
 
+    # Real (monotonic) wall time of the emulation loop. CLOCK_MONOTONIC is not
+    # faked (FAKETIME_DONT_FAKE_MONOTONIC=1), unlike time.time() in this process.
+    simulation.loop_t0 = time.monotonic()
     # with tracer.start_as_current_span("simulation.advance"):
     try:
         with simulation.telemetry.span("engine.prime_simulation"):
@@ -259,6 +282,7 @@ def run(
     try:
         with simulation.telemetry.span("engine.reactor_run"):
             adapter.start_reactor()
+        _write_wall_time(config.output_dir, simulation)
     except Exception as e:
         message = (
             _finalize_failure(simulation)
@@ -553,6 +577,7 @@ class Simulation(object):
                 raise ValueError("fixed_rate needs clock_rate > 0 and clock_tick_s > 0")
             if self.batch_job_starts:
                 raise ValueError("fixed_rate needs batch_job_starts = false")
+        self.loop_t0 = None
         self._fr_timer = None
         self._fr_t0 = None
         self._fr_r0 = None
@@ -1107,6 +1132,8 @@ class Simulation(object):
 
         self.final_quiescence_probe_sent = False
         job.real_start = time.time()
+        if self.loop_t0 is not None:
+            job.real_start_mono = time.monotonic() - self.loop_t0
         self.num_started += 1
         with self.telemetry.span(
             "simulation.start_job",
