@@ -54,6 +54,9 @@ fluxion_span_names = [
 # Flux eventlog windows that must not contain a jump:
 #   alloc->start  : Fluxion allocated, Sim Exec not yet started (quiescence Gate 3)
 #   release->free : job-manager -> Fluxion sched.free RPC open
+# A third window is always checked when DFTracer has run_match spans with jobid:
+#   match->alloc  : end of the job's allocating run_match -> Flux alloc
+#                   (sched.alloc response in flight; the window Gate 3 guards)
 flux_eventlog_windows = [["alloc", "start"], ["release", "free"]]
 
 [c6]  # no start before submit or before the triggering event

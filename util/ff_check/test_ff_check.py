@@ -74,14 +74,18 @@ def dft_events(spec):
         a = j["flux"]["alloc"]
         m = a - 0.003 + spec["match_shift"].get(j["ti"], 0.0)
         flx.append(("sched_loop_active", a - 0.004, 0.002, {"real_ns": "2000000", "seq": "1"}, 11))
-        flx.append(("handle_match_success", m, 0.001,
-                    {"jobid": str(j["id"]), "match_status": "ALLOCATED", "reserved": "false"}, 11))
+        if not spec.get("no_handle_match_success"):
+            flx.append(("handle_match_success", m, 0.001,
+                        {"jobid": str(j["id"]), "match_status": "ALLOCATED", "reserved": "false"}, 11))
+        if spec.get("run_match_spans"):
+            flx.append(("run_match", m - 0.001, 0.001, {"jobid": str(j["id"])}, 11))
         flx.append(("cancel_request_cb", j["flux"]["free"] - 0.0005, 0.0001, {}, 12))
     for jid_int, ts, at in spec["reservations"]:
         flx.append(("handle_match_success", ts, 0.001,
                     {"jobid": str(jid_int), "match_status": "RESERVED", "reserved": "true", "at": str(at)}, 11))
-    for name, ts, dur, tid in spec["extra_spans"]:
-        flx.append((name, ts, dur, {}, tid))
+    for e in spec["extra_spans"]:
+        name, ts, dur, tid = e[:4]
+        flx.append((name, ts, dur, dict(e[4]) if len(e) > 4 else {}, tid))
     # emission order = span end time per thread (as DFTracer writes at span end)
     flx.sort(key=lambda e: e[1] + e[2])
     out = [{"name": "CM", "cat": "dftracer", "pid": p, "tid": p, "ph": "M",
@@ -279,6 +283,52 @@ def test_c5_fail_jump_inside_alloc_start_window(tmp_path, spec):
     r = check(make_old(tmp_path, spec))["C5"]
     assert r["status"] == "fail"
     assert r["subchecks"]["jumps_in_flux_rpc_windows"]["offending_job_ids"] == [j["jobid"]]
+
+
+def test_c5_match_to_alloc_passes_when_alloc_follows_match(tmp_path, spec):
+    spec["run_match_spans"] = True
+    m = check(make_old(tmp_path, spec))["C5"]["subchecks"]["jumps_in_match_to_alloc"]
+    assert m["status"] == "pass" and m["measured"]["jobs"] == 4
+    assert m["measured"]["max_window_s"] < 0.01
+
+
+def test_c5_fail_jump_between_match_and_alloc(tmp_path, spec):
+    # Acceptance test 3: Gate 3 off lets the clock jump after Fluxion's
+    # decision but before Flux posts alloc. alloc->start stays closed.
+    spec["run_match_spans"] = True
+    j = spec["jobs"][1]
+    j["flux"]["alloc"], j["flux"]["start"] = 1031.5, 1031.501
+    spec["match_shift"] = {1: 1001.0 - 1031.497}  # Fluxion decided at ~1001.0, before the jump
+    r = check(make_old(tmp_path, spec))["C5"]
+    m = r["subchecks"]["jumps_in_match_to_alloc"]
+    assert r["status"] == "fail" and m["status"] == "fail"
+    assert m["offending_job_ids"] == [j["jobid"]]
+    assert r["subchecks"]["jumps_in_flux_rpc_windows"]["status"] == "pass"
+
+
+def test_c5_match_to_alloc_uses_last_match_before_alloc(tmp_path, spec):
+    # An earlier run_match for the same job (e.g. a reservation attempt before
+    # the jump) is not the allocating decision.
+    spec["run_match_spans"] = True
+    j = spec["jobs"][2]                          # alloc 1050.008, after the 1031.02 -> 1050 jump
+    spec["extra_spans"] = [("run_match", 1031.0, 0.001, 11, {"jobid": str(j["id"])})]
+    m = check(make_old(tmp_path, spec))["C5"]["subchecks"]["jumps_in_match_to_alloc"]
+    assert m["status"] == "pass"
+
+
+def test_c9_falls_back_to_run_match_without_handle_match_success(tmp_path, spec):
+    spec["no_handle_match_success"] = True
+    spec["run_match_spans"] = True
+    r = check(make_old(tmp_path, spec))["C9"]
+    assert r["status"] == "pass" and "run_match" in r["measured"]["fluxion_time_source"]
+
+
+def test_c9_fallback_fails_on_late_alloc(tmp_path, spec):
+    spec["no_handle_match_success"] = True
+    spec["run_match_spans"] = True
+    spec["match_shift"] = {1: -5.0}              # Fluxion decided 5 s (emulated) before START
+    r = check(make_old(tmp_path, spec))["C9"]
+    assert r["status"] == "fail" and spec["jobs"][1]["jobid"] in r["offending_job_ids"]
 
 
 def test_c5_not_evaluable_without_dftracer(tmp_path, spec):

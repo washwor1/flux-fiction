@@ -45,7 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.2"
+VERSION = "0.3"
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE / "thresholds.toml"
 CRITERIA = ["C%d" % i for i in range(1, 13)]
@@ -902,6 +902,26 @@ def c4(run, cfg, cap):
     return combine(subs, cap, threshold=thr)
 
 
+def _match_ends(d):
+    """jobid_int -> sorted end times of Fluxion run_match spans carrying that jobid."""
+    _, ts, dur, jid, _ = d.spans(["run_match"])
+    out = defaultdict(list)
+    for a, b, j in zip(ts, dur, jid):
+        if j >= 0:
+            out[int(j)].append(float(a + b))
+    for v in out.values():
+        v.sort()
+    return out
+
+
+def _decision_end(ends, alloc, eps):
+    """End of the last run_match for a job that finished by Flux's alloc (the allocating match)."""
+    if not ends or alloc is None:
+        return None
+    k = bisect.bisect_right(ends, alloc + eps)
+    return ends[k - 1] if k else None
+
+
 def c5(run, cfg, cap):
     t = cfg["c5"]
     thr = {"max_jumps_in_open_spans": t["max_jumps_in_open_spans"], "min_jump_s": t["min_jump_s"],
@@ -917,6 +937,7 @@ def c5(run, cfg, cap):
         reason = "no faketime_advance events (flux-fiction not traced or no faketime)"
         subs["jumps_in_fluxion_spans"] = sub(NE, reason=reason)
         subs["jumps_in_flux_rpc_windows"] = sub(NE, reason=reason)
+        subs["jumps_in_match_to_alloc"] = sub(NE, reason=reason, supplementary=True)
     else:
         j0 = [x[0] for x in jumps]
         if not len(sp_ts):
@@ -986,6 +1007,47 @@ def c5(run, cfg, cap):
                     {"windows": ["%s->%s" % w for w in usable], "windows_skipped_no_data": skipped,
                      "window_start_source": start_src, "jumps_inside_windows": dict(cnt), "examples": ex[:cap]},
                     None, off, cap=cap)
+        # match->alloc: Fluxion decided (end of the job's allocating run_match)
+        # but Flux has not yet posted alloc; the sched.alloc response is in
+        # flight. A jump here means Flux records the allocation at a later
+        # emulated time than Fluxion made it (quiescence Gate 3 not holding).
+        # Supplementary: it fails C5 when it finds a jump, but traces whose
+        # run_match spans carry no jobid leave C5 to the other sub-checks.
+        mends = _match_ends(d)
+        if run.flux is None:
+            subs["jumps_in_match_to_alloc"] = sub(NE, reason="no Flux eventlog", supplementary=True)
+        elif not mends:
+            subs["jumps_in_match_to_alloc"] = sub(NE, reason="no Fluxion run_match spans with jobid", supplementary=True)
+        else:
+            n, off, ex, gaps = 0, [], [], []
+            for jid, v in run.flux.items():
+                a1 = v.get("alloc")
+                a0 = _decision_end(mends.get(jobid_int(jid)), a1, eps)
+                if a0 is None:
+                    continue
+                gaps.append((a1 - a0, jid))
+                lo = bisect.bisect_left(j0, a0 - eps)
+                for k in range(lo, len(jumps)):
+                    a, b = jumps[k]
+                    if a > a1 + eps:
+                        break
+                    if b <= a1 + eps:
+                        n += 1
+                        off.append(jid)
+                        ex.append({"jobid": jid, "window_s": rnd(a1 - a0), "jump_from": rnd(a),
+                                   "jump_s": rnd(b - a)})
+            if not gaps:
+                subs["jumps_in_match_to_alloc"] = sub(NE, reason="no job has both a run_match span and a Flux alloc",
+                                                       supplementary=True)
+            else:
+                gaps.sort(reverse=True)
+                subs["jumps_in_match_to_alloc"] = sub(
+                    PASS if n <= t["max_jumps_in_open_spans"] else FAIL,
+                    {"jobs": len(gaps), "jumps_inside_windows": n,
+                     "max_window_s": rnd(gaps[0][0]), "max_window_jobid": gaps[0][1],
+                     "window": "end of last run_match for the job at or before Flux alloc -> Flux alloc",
+                     "examples": ex[:cap]},
+                    None, off, cap=cap, supplementary=True)
     _, l_ts, l_dur, _, l_real = d.spans(["sched_loop_active"])
     ok = ~np.isnan(l_real)
     l_ts, l_dur, l_real = l_ts[ok], l_dur[ok], l_real[ok]
@@ -1184,22 +1246,36 @@ def c9(run, cfg, cap):
     if run.jobs is None:
         return result(NE, reason="no flux-fiction job records", cap=cap)
     d = run.dft(cfg)
-    if d is None or not d.match_alloc:
-        return result(NE, reason="no Fluxion handle_match_success ALLOCATED spans with jobid (DFTracer)",
-                      threshold={"max_abs_diff_s": thr}, cap=cap)
+    if d is None or not d.has_fluxion:
+        return result(NE, reason="no Fluxion DFTracer spans", threshold={"max_abs_diff_s": thr}, cap=cap)
     diffs = []
-    for jid, j in run.jobs.items():
-        m = d.match_alloc.get(jobid_int(jid))
-        if m is not None and j["start"] is not None:
-            diffs.append((jid, m[0] - j["start"]))
+    if d.match_alloc:
+        src = "handle_match_success (ALLOCATED) start"
+        for jid, j in run.jobs.items():
+            m = d.match_alloc.get(jobid_int(jid))
+            if m is not None and j["start"] is not None:
+                diffs.append((jid, m[0] - j["start"]))
+    else:
+        # Not every policy path emits handle_match_success (FCFS does not);
+        # the allocating run_match is the last one for the job that ended by
+        # Flux's alloc.
+        src = "end of the job's last run_match at or before Flux alloc (no handle_match_success spans)"
+        mends = _match_ends(d)
+        eps = cfg["c5"]["containment_eps_s"]
+        for jid, j in run.jobs.items():
+            m = _decision_end(mends.get(jobid_int(jid)), _flux(run, jid, "alloc"), eps)
+            if m is not None and j["start"] is not None:
+                diffs.append((jid, m - j["start"]))
     if not diffs:
-        return result(NE, reason="no job matched between DFTracer and job records", cap=cap)
+        return result(NE, reason="no job matched between Fluxion decision spans and job records",
+                      threshold={"max_abs_diff_s": thr}, cap=cap)
     off = [jid for jid, x in sorted(diffs, key=lambda x: -abs(x[1])) if abs(x) > thr]
     return result(PASS if not off else FAIL,
                   {"jobs": len(diffs), "max_abs_diff_s": rnd(max(abs(x) for _, x in diffs)),
                    "max_fluxion_minus_emulated_s": rnd(max(x for _, x in diffs)),
                    "min_fluxion_minus_emulated_s": rnd(min(x for _, x in diffs)),
-                   "method": "Fluxion's clock at handle_match_success (ALLOCATED) vs emulated START; "
+                   "fluxion_time_source": src,
+                   "method": "Fluxion's clock at its allocation decision vs emulated START; "
                              "reservation/walltime ends are computed from that clock"},
                   {"max_abs_diff_s": thr}, off, cap=cap)
 
