@@ -1,0 +1,100 @@
+# ff-check thresholds. Every number here is a PROPOSAL: change it here, never in code.
+# Times are seconds on the emulated (faked) clock unless the key says otherwise.
+
+[general]
+# Offending job ids listed per criterion (the full count is always reported).
+max_offenders = 20
+# Above this many jobs, pairwise order checks (C4) fall back to adjacent pairs.
+max_pairwise_jobs = 30000
+
+[c1]  # run complete
+ok_states = ["succeeded", "completed"]
+ok_return_codes = [0]
+# Every job must also have alloc/start/finish/free in Flux's eventlog.
+require_flux_eventlog = true
+
+[c2]  # provenance
+# Dotted keys into provenance.json as written by flux_fiction/cli/run_contract.py
+# (schema ff-run-provenance/1). A key whose value is empty/false counts as missing,
+# so boolean settings are checked through a non-boolean sibling (match_format).
+required_keys = [
+  "host",
+  "flux_fiction.commit", "builds.build_id", "builds.fluxion_commit", "builds.flux_core_commit",
+  "builds.libfaketime_commit", "builds.container_image_digest",
+  "flux_versions_in_container.libflux-core",
+  "scheduler.queue_policy", "scheduler.match_policy", "scheduler.match_format",
+  "config.sha256", "config.start_time_source", "config.clock_mode",
+  "faketime.mode", "input.sha256",
+]
+
+[c3]  # recorded start = Flux alloc (observed-start mode)
+max_abs_start_minus_alloc_s = 0.1
+
+[c4]  # scheduler agrees with flux-fiction
+max_gap_s = 0.1
+max_order_disagreements = 0
+# Two events closer than this are a tie, never an order disagreement.
+order_tie_tol_s = 0.001
+
+[c5]  # no emulated-clock advance inside an open Fluxion span or RPC window
+max_jumps_in_open_spans = 0
+# faketime_advance events shorter than this are natural waits (flux-fiction's
+# near_event_threshold, default 1.0 s), not jumps.
+min_jump_s = 1.0
+# sched_loop_active: (emulated dur - real_ns) above this means the clock moved
+# faster than real time while the loop was open.
+span_excess_tol_s = 0.05
+containment_eps_s = 0.001
+fluxion_span_names = [
+  "sched_loop_active", "run_sched_loop", "allocate_orelse_reserve_jobs",
+  "cancel_reserved_jobs", "next_match_iter", "handle_match_success",
+  "handle_match_failure", "run_match", "match_multi_request_cb",
+  "feasibility_request_cb", "cancel_request_cb",
+]
+# Flux eventlog windows that must not contain a jump:
+#   alloc->start  : Fluxion allocated, Sim Exec not yet started (quiescence Gate 3)
+#   release->free : job-manager -> Fluxion sched.free RPC open
+flux_eventlog_windows = [["alloc", "start"], ["release", "free"]]
+
+[c6]  # no start before submit or before the triggering event
+tol_s = 0.001
+max_violations = 0
+
+[c7]  # finish - start = prescribed runtime
+max_abs_runtime_error_s = 1.0
+# "ff" = flux-fiction FINISH-START; "flux_eventlog" = Flux finish-start.
+sources = ["ff", "flux_eventlog"]
+# Without the input trace, use the emulator's parsed copy of each job's runtime
+# (DFTracer job_complete.dur). Reported as the reference used.
+allow_dftracer_runtime_reference = true
+
+[c8]  # backfill never delays a reservation ahead of it
+tol_s = 1.0
+max_violations = 0
+
+[c9]  # Fluxion "now" = emulated time
+max_abs_diff_s = 1.0
+
+[c10]  # no node held by two jobs at once
+overlap_tol_s = 0.000001
+max_violations = 0
+clocks = ["ff", "flux_eventlog"]
+
+[c11]  # time never moves backward; submits match the input trace
+backward_tol_s = 0.001
+submit_match_tol_s = 0.001
+max_violations = 0
+# The DFTracer job_submit copy comes from the same parsed trace as SUBMIT, so it
+# cannot catch a wrong trace (e.g. the t_submit timezone bug). Off by default.
+allow_dftracer_submit_reference = false
+
+[c12]  # busy nodes never exceed the graph
+max_violations = 0
+clocks = ["ff", "flux_eventlog"]
+
+[replays]  # per experiment (ff_replays.py / ff_check_batch.py): FCFS identical, backfill reports spread
+# Largest per-job wait (START - SUBMIT) spread across FCFS replays that still counts as identical.
+# Observed-start mode adds real-time jitter (C3: <= 0.038 s per run), so two replays can differ by ~0.08 s.
+fcfs_max_spread_s = 0.5
+# Jobs whose spread exceeds this are counted as "differ" in the report.
+tie_tol_s = 0.5
