@@ -165,7 +165,14 @@ class ExperimentConfig:
     # at which Flux started the job, so scheduler/emulator latency delays both the
     # start and the finish, as on a real system. "event" = the logical time of the
     # event that triggered the scheduling pass (latency never moves the job).
+    # "lag_agnostic" = as an infinitely fast scheduler: no later than any
+    # delivered event, never before the job's submit or before its resources
+    # were free (lag_agnostic_rule), and in queue order under FCFS. ff-check
+    # skips the Flux-clock agreement checks (C3, C4 alloc, C7 Flux, C9) in it.
     start_time_source: str = "observed"
+    # lag_agnostic only. "nodes": latest release of the job's own nodes.
+    # "latest_finish": latest completion anywhere (late-biased, never early).
+    lag_agnostic_rule: str = "nodes"
     jobtap_logging: bool = False
     rabbit_storage_emit_dw: bool = False
     rabbit_storage_name: str = "rabbit"
@@ -265,7 +272,8 @@ class ExperimentConfigModel(BaseModel):
     backend: Optional[str] = "flux"
     batch_job_starts: bool = True
     account_system_latency: bool = True
-    start_time_source: Literal["observed", "event"] = "observed"
+    start_time_source: Literal["observed", "event", "lag_agnostic"] = "observed"
+    lag_agnostic_rule: Literal["nodes", "latest_finish"] = "nodes"
     jobtap_logging: bool = False
     rabbit_storage_emit_dw: bool = False
     rabbit_storage_name: str = "rabbit"
@@ -451,6 +459,7 @@ def from_toml(args: dict) -> ExperimentConfig:
         "quiescent_accumulation_window",
         "account_system_latency",
         "start_time_source",
+        "lag_agnostic_rule",
         "jobtap_logging",
         "submit_novalidate",
         "otel_enabled",

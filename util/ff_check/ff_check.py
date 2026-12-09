@@ -787,8 +787,18 @@ def _flux(run, jid, key):
     return (run.flux or {}).get(jid, {}).get(key)
 
 
+LAG_AGNOSTIC_SKIP = ("start_time_source = lag_agnostic: STARTED is deliberately not Flux's "
+                     "clock (as if the scheduler were infinitely fast), so agreement with it is not a criterion")
+
+
+def _lag_agnostic(run):
+    return run.config.get("start_time_source") == "lag_agnostic"
+
+
 def c3(run, cfg, cap):
     thr = cfg["c3"]["max_abs_start_minus_alloc_s"]
+    if _lag_agnostic(run):
+        return result(NE, reason=LAG_AGNOSTIC_SKIP, cap=cap)
     if run.jobs is None:
         return result(NE, reason="no flux-fiction job records", cap=cap)
     if run.flux is None:
@@ -861,8 +871,12 @@ def c4(run, cfg, cap):
     if run.jobs is None or run.flux is None:
         return result(NE, reason="needs flux-fiction records and Flux eventlog", threshold=thr, cap=cap)
     subs = {}
-    subs["alloc_ff_vs_flux"] = _agree(_pairs(run, lambda i, j: j["start"], lambda i, j: _flux(run, i, "alloc")),
-                                      t["max_gap_s"], t["order_tie_tol_s"], mp, cap, "START and Flux alloc")
+    if _lag_agnostic(run):
+        subs["alloc_ff_vs_flux"] = sub(NE, reason=LAG_AGNOSTIC_SKIP, supplementary=True)
+    else:
+        subs["alloc_ff_vs_flux"] = _agree(
+            _pairs(run, lambda i, j: j["start"], lambda i, j: _flux(run, i, "alloc")),
+            t["max_gap_s"], t["order_tie_tol_s"], mp, cap, "START and Flux alloc")
     if any(v.get("free") is not None for v in run.flux.values()):
         subs["free_ff_vs_flux"] = _agree(_pairs(run, lambda i, j: j["finish"], lambda i, j: _flux(run, i, "free")),
                                          t["max_gap_s"], t["order_tie_tol_s"], mp, cap, "FINISH and Flux free")
@@ -1164,6 +1178,9 @@ def c7(run, cfg, cap):
         if src == "ff":
             get = lambda jid, j: (j["finish"] - j["start"]) if None not in (j["finish"], j["start"]) else None
         elif src == "flux_eventlog":
+            if _lag_agnostic(run):
+                subs[src] = sub(NE, reason=LAG_AGNOSTIC_SKIP, supplementary=True)
+                continue
             if run.flux is None or not any(v.get("start") is not None and v.get("finish") is not None for v in run.flux.values()):
                 subs[src] = sub(NE, reason="no Flux eventlog start/finish", supplementary=True)
                 continue
@@ -1243,6 +1260,8 @@ def c8(run, cfg, cap):
 
 def c9(run, cfg, cap):
     thr = cfg["c9"]["max_abs_diff_s"]
+    if _lag_agnostic(run):
+        return result(NE, reason=LAG_AGNOSTIC_SKIP, threshold={"max_abs_diff_s": thr}, cap=cap)
     if run.jobs is None:
         return result(NE, reason="no flux-fiction job records", cap=cap)
     d = run.dft(cfg)

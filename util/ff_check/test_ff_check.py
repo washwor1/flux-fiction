@@ -136,7 +136,8 @@ def make_old(tmp, spec, with_trace=True):
         write_trace(trace, spec)
     (gen / "task.json").write_text(json.dumps({"trace_rows": len(spec["trace"]), "queue_policy": "easy"}))
     (child / "launch_config.toml").write_text(
-        '[flux_fiction]\njob_traces = "%s"\nnnodes = %d\nstart_time_source = "observed"\n' % (trace, spec["nnodes"]))
+        '[flux_fiction]\njob_traces = "%s"\nnnodes = %d\nstart_time_source = "%s"\n'
+        % (trace, spec["nnodes"], spec.get("start_time_source", "observed")))
     (child / "status.json").write_text(json.dumps(spec["status"]))
     with open(child / "output" / "job_transitions.csv", "w", newline="") as fh:
         w = csv.writer(fh)
@@ -576,3 +577,28 @@ def test_replays_fcfs_order_change_fails_even_with_small_drift(tmp_path, spec):
     assert g["status"] == "fail" and g["max_wait_spread_s"] == pytest.approx(0.5)
     assert g["order_mismatch"]["position"] == 0
     assert "scheduling order differs" in g["reason"]
+
+
+# ---------------------------------------------------------------- lag_agnostic
+def test_lag_agnostic_skips_flux_clock_agreement(tmp_path, spec):
+    # START stamped well before Flux's alloc (the lag the mode removes).
+    spec["start_time_source"] = "lag_agnostic"
+    spec["run_match_spans"] = True
+    spec["no_handle_match_success"] = True
+    for j in spec["jobs"]:
+        j["flux"]["alloc"] += 5.0
+        j["flux"]["start"] += 5.0
+    c = check(make_old(tmp_path, spec))
+    assert c["C3"]["status"] == "not_evaluable" and "lag_agnostic" in c["C3"]["reason"]
+    assert c["C9"]["status"] == "not_evaluable"
+    assert c["C4"]["subchecks"]["alloc_ff_vs_flux"]["status"] == "not_evaluable"
+    assert c["C7"]["subchecks"]["flux_eventlog"]["status"] == "not_evaluable"
+    assert c["C7"]["subchecks"]["ff"]["status"] == "pass"
+
+
+def test_lag_agnostic_still_checks_node_overlap(tmp_path, spec):
+    spec["start_time_source"] = "lag_agnostic"
+    j = spec["jobs"][2]
+    j["start"], j["finish"] = 1049.0, 1069.0     # on job 0's nodes before they free at 1050.004
+    c = check(make_old(tmp_path, spec))
+    assert c["C10"]["status"] == "fail" or c["C6"]["status"] == "fail"

@@ -62,6 +62,10 @@ def experiment_key(run):
         ("disable_gate3", str(bool(pc.get("disable_gate3") or _cfg_get(run, "disable_gate3")))),
         # runs from before the option existed dispatched one bucket per reply (= False)
         ("dispatch_due_events", str(bool(pc.get("dispatch_due_events", False)))),
+        ("lag_agnostic_rule", str(pc.get("lag_agnostic_rule") or _cfg_get(run, "lag_agnostic_rule")
+                                  if str(pc.get("start_time_source") or _cfg_get(run, "start_time_source")) == "lag_agnostic"
+                                  else None)),
+        ("faketime_frozen", str(bool(pc.get("faketime_frozen") or _cfg_get(run, "faketime_frozen")))),
         ("omit_core_resources", str(bool(pc.get("omit_core_resources") or _cfg_get(run, "omit_core_resources")))),
         ("input", str(inp)),
     )

@@ -41,7 +41,9 @@ logger = logging.getLogger(__name__)
 CLOCK_MODES = ("quiescence", "fixed_rate")
 
 # Where a job's STARTED comes from under faketime (see Simulation.start_job).
-START_TIME_SOURCES = ("observed", "event")
+START_TIME_SOURCES = ("observed", "event", "lag_agnostic")
+# lag_agnostic: what bounds a job's STARTED from below (see _lag_agnostic_start).
+LAG_AGNOSTIC_RULES = ("nodes", "latest_finish")
 
 # How often (in time-steps) to stat the early-finalize sentinel. Cheap next to
 # the status.json write that already happens every step, but throttled anyway.
@@ -57,6 +59,18 @@ FLUXION_MODULE_STATS = (
 class EngineResult:
     ok: bool
     message: str = ""
+
+
+def _queue_policy(config_json: str | None) -> str | None:
+    """Fluxion qmanager queue-policy from the scheduler config JSON, if readable."""
+    if not config_json:
+        return None
+    try:
+        with open(config_json, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return (data.get("sched-fluxion-qmanager") or {}).get("queue-policy")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _write_summary_file(path: str | None, payload: dict) -> None:
@@ -226,6 +240,8 @@ def _run(
         clock_tick_s=getattr(config, "clock_tick_s", 0.01),
         disable_gate3=getattr(config, "disable_gate3", False),
         dispatch_due_events=getattr(config, "dispatch_due_events", True),
+        lag_agnostic_rule=getattr(config, "lag_agnostic_rule", "nodes"),
+        lag_agnostic_fcfs=_queue_policy(getattr(config, "config_json", None)) == "fcfs",
     )
 
     run_span_id = simulation.telemetry.start_span(
@@ -422,6 +438,11 @@ def _run(
         "last_quiescent_epoch": int(simulation.last_quiescent_epoch),
         "stale_quiescence_replies": int(simulation.stale_quiescence_replies),
         "dispatch_due_events": bool(simulation.dispatch_due_events),
+        "lag_agnostic_rule": (simulation.lag_agnostic_rule
+                              if simulation.start_time_source == "lag_agnostic" else None),
+        "lag_agnostic_fcfs_order": (bool(simulation.lag_agnostic_fcfs)
+                                    if simulation.start_time_source == "lag_agnostic" else None),
+        "lag_agnostic_node_fallbacks": int(simulation.lag_agnostic_node_fallbacks),
         "due_buckets_dispatched_while_waiting": int(simulation.due_buckets_dispatched),
         "flux_observed_start_lag_samples": len(observed_start_lags),
         "flux_observed_start_lag_avg_seconds": observed_start_lag_avg,
@@ -517,6 +538,8 @@ class Simulation(object):
             clock_tick_s: float = 0.01,
             disable_gate3: bool = False,
             dispatch_due_events: bool = True,
+            lag_agnostic_rule: str = "nodes",
+            lag_agnostic_fcfs: bool = False,
     ):
         self.event_list = event_list
         self.job_map = job_map
@@ -559,6 +582,18 @@ class Simulation(object):
                 f"start_time_source must be one of {START_TIME_SOURCES}, got {start_time_source!r}"
             )
         self.start_time_source = start_time_source
+        if lag_agnostic_rule not in LAG_AGNOSTIC_RULES:
+            raise ValueError(
+                f"lag_agnostic_rule must be one of {LAG_AGNOSTIC_RULES}, got {lag_agnostic_rule!r}"
+            )
+        self.lag_agnostic_rule = lag_agnostic_rule
+        # FCFS starts jobs in queue order, so an infinitely fast FCFS scheduler
+        # never starts a job before the one ahead of it.
+        self.lag_agnostic_fcfs = bool(lag_agnostic_fcfs)
+        self._node_release = {}         # node id -> latest emulated release
+        self._last_finish_time = None   # latest emulated completion delivered
+        self._last_la_start = None      # STARTED of the previous job (FCFS order)
+        self.lag_agnostic_node_fallbacks = 0
         self.jobtap_logging = bool(jobtap_logging)
         self.output_dir = output_dir
         self.faketime_controller = faketime_controller
@@ -1198,6 +1233,8 @@ class Simulation(object):
                     # (STARTED + runtime), as it would on a real system. Never
                     # earlier than the triggering event's logical time.
                     start_time = max(job.flux_observed_start, models.qtime(self.current_time))
+                elif self.start_time_source == "lag_agnostic":
+                    start_time = self._lag_agnostic_start(job)
                 else:
                     # "event": stamp the logical time of the triggering event.
                     # The schedule then looks as if the scheduler responded
@@ -1206,7 +1243,10 @@ class Simulation(object):
                     start_time = models.qtime(self.current_time)
                 job.mark_started(start_time)
             elif self.account_system_latency:
-                start_time = models.qtime(self.current_time)
+                if self.start_time_source == "lag_agnostic":
+                    start_time = self._lag_agnostic_start(job)
+                else:
+                    start_time = models.qtime(self.current_time)
                 job.mark_started(start_time)
                 job.ack_start(self.adapter)
             else:
@@ -1228,10 +1268,11 @@ class Simulation(object):
                     # RPC (pid/tid stay dummy/constant — this single Python
                     # process emulates every node, so mhost is the only field
                     # that actually distinguishes nodes in the trace).
-                    nodes = []
-                    _src = None
+                    nodes = getattr(job, "allocated_nodes", None) or []
+                    _src = "cached" if nodes else None
                     try:
-                        nodes, _src = self.adapter.nodelist_lookup(jobid)
+                        if not nodes:
+                            nodes, _src = self.adapter.nodelist_lookup(jobid)
                     except Exception as e:
                         logger.warning("dftrace job_start nodelist_lookup failed jobid=%s: %r", jobid, e)
                         nodes = []
@@ -1264,6 +1305,54 @@ class Simulation(object):
                 # armed for.
                 self._arm_due_timer()
 
+    def _lag_agnostic_start(self, job):
+        """STARTED as an infinitely fast scheduler would have produced it.
+
+        Scheduler latency never delays a start, but nothing can start before
+        it was submitted or before its resources were free: the scheduler
+        being fast does not make running jobs finish sooner.
+
+        rule "nodes": the latest release of any node the job was given
+        (falls back to "latest_finish" when the node list is unknown).
+        rule "latest_finish": the latest completion delivered so far.
+        Under EASY/conservative "nodes" can be early: a job held back by a
+        reservation, not by its own nodes, is stamped when its nodes freed.
+        """
+        floor = models.qtime(job.submit_time)
+        avail = None
+        if self.lag_agnostic_rule == "nodes":
+            nodes = getattr(job, "allocated_nodes", None)
+            if not nodes:
+                try:
+                    nodes, _src = self.adapter.nodelist_lookup(job.jobid)
+                except Exception as e:
+                    logger.warning("lag_agnostic nodelist_lookup failed jobid=%s: %r", job.jobid, e)
+                    nodes = []
+                job.allocated_nodes = nodes
+            if nodes:
+                rel = [self._node_release[n] for n in nodes if n in self._node_release]
+                avail = max(rel) if rel else None
+            else:
+                self.lag_agnostic_node_fallbacks += 1
+                avail = self._last_finish_time
+        else:
+            avail = self._last_finish_time
+        if avail is not None:
+            floor = max(floor, avail)
+        if self.lag_agnostic_fcfs and self._last_la_start is not None:
+            floor = max(floor, self._last_la_start)
+        # Every bound above is an event already delivered, so this never
+        # exceeds the current emulated time; clamp in case of rounding.
+        start = min(models.qtime(floor), models.qtime(self.current_time))
+        self._last_la_start = start
+        return start
+
+    def _record_release(self, job, t):
+        self._last_finish_time = t if self._last_finish_time is None else max(self._last_finish_time, t)
+        for n in getattr(job, "allocated_nodes", None) or []:
+            prev = self._node_release.get(n)
+            self._node_release[n] = t if prev is None else max(prev, t)
+
     def complete_job(self, job):
         '''
         This is used to trigger the finish and release events for a job when the time to complete it is reached
@@ -1271,6 +1360,8 @@ class Simulation(object):
         self.num_complete += 1
         self.final_quiescence_probe_sent = False
         t = models.qtime(self.current_time)
+        if self.start_time_source == "lag_agnostic":
+            self._record_release(job, t)
         # Log job completion as simulated-time event (spans from start to finish)
         if _dft_available:
             try:
