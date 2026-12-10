@@ -588,8 +588,11 @@ def test_lag_agnostic_skips_flux_clock_agreement(tmp_path, spec):
     for j in spec["jobs"]:
         j["flux"]["alloc"] += 5.0
         j["flux"]["start"] += 5.0
+        if j["flux"].get("free") is not None:
+            j["flux"]["free"] += 5.0
     c = check(make_old(tmp_path, spec))
     assert c["C3"]["status"] == "not_evaluable" and "lag_agnostic" in c["C3"]["reason"]
+    assert c["C4"]["subchecks"]["free_ff_vs_flux"]["status"] == "not_evaluable"
     assert c["C9"]["status"] == "not_evaluable"
     assert c["C4"]["subchecks"]["alloc_ff_vs_flux"]["status"] == "not_evaluable"
     assert c["C7"]["subchecks"]["flux_eventlog"]["status"] == "not_evaluable"

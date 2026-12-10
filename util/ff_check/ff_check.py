@@ -877,7 +877,10 @@ def c4(run, cfg, cap):
         subs["alloc_ff_vs_flux"] = _agree(
             _pairs(run, lambda i, j: j["start"], lambda i, j: _flux(run, i, "alloc")),
             t["max_gap_s"], t["order_tie_tol_s"], mp, cap, "START and Flux alloc")
-    if any(v.get("free") is not None for v in run.flux.values()):
+    if _lag_agnostic(run):
+        # FINISH = STARTED + runtime, so it is off Flux's clock for the same reason.
+        subs["free_ff_vs_flux"] = sub(NE, reason=LAG_AGNOSTIC_SKIP, supplementary=True)
+    elif any(v.get("free") is not None for v in run.flux.values()):
         subs["free_ff_vs_flux"] = _agree(_pairs(run, lambda i, j: j["finish"], lambda i, j: _flux(run, i, "free")),
                                          t["max_gap_s"], t["order_tie_tol_s"], mp, cap, "FINISH and Flux free")
     else:

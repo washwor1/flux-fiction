@@ -446,6 +446,8 @@ def _run(
         "lag_agnostic_fcfs_order": (bool(simulation.lag_agnostic_fcfs)
                                     if simulation.start_time_source == "lag_agnostic" else None),
         "lag_agnostic_node_fallbacks": int(simulation.lag_agnostic_node_fallbacks),
+        "lag_agnostic_late_completions": int(simulation.lag_agnostic_late_completions),
+        "lag_agnostic_max_late_s": float(simulation.lag_agnostic_max_late_s),
         "due_buckets_dispatched_while_waiting": int(simulation.due_buckets_dispatched),
         "flux_observed_start_lag_samples": len(observed_start_lags),
         "flux_observed_start_lag_avg_seconds": observed_start_lag_avg,
@@ -598,6 +600,8 @@ class Simulation(object):
         self._last_finish_time = None   # latest emulated completion delivered
         self._last_la_start = None      # STARTED of the previous job (FCFS order)
         self.lag_agnostic_node_fallbacks = 0
+        self.lag_agnostic_late_completions = 0  # completions delivered after START + runtime
+        self.lag_agnostic_max_late_s = 0.0
         self.jobtap_logging = bool(jobtap_logging)
         self.output_dir = output_dir
         self.faketime_controller = faketime_controller
@@ -1304,7 +1308,9 @@ class Simulation(object):
             job.queue_wait = job.queue_wait_time()
 
             ct = models.qtime(job.complete_time)
-            cb = models.make_tagged_cb("complete", job, lambda: self.complete_job(job), ct)
+            if self.start_time_source == "lag_agnostic":
+                ct = self._lag_agnostic_delivery(ct)
+            cb =models.make_tagged_cb("complete", job, lambda: self.complete_job(job), ct)
             self.event_list.add_event(ct, cb)
             self.step_expect[ct]["finishes"] += 1
             if self.quiescence_inflight and self._due_dispatch_enabled():
@@ -1354,6 +1360,21 @@ class Simulation(object):
         self._last_la_start = start
         return start
 
+    def _lag_agnostic_delivery(self, ct):
+        """When to deliver a completion whose logical time is ct.
+
+        A back-dated START can put START + runtime behind events already
+        delivered. FINISH keeps that logical time (see complete_job), but the
+        completion reaches Flux no earlier than now: emulated time must never
+        run backward, or later jobs are stamped before their own submit.
+        """
+        now = models.qtime(self.current_time)
+        if ct >= now:
+            return ct
+        self.lag_agnostic_late_completions += 1
+        self.lag_agnostic_max_late_s = max(self.lag_agnostic_max_late_s, float(now) - float(ct))
+        return now
+
     def _record_release(self, job, t):
         self._last_finish_time = t if self._last_finish_time is None else max(self._last_finish_time, t)
         for n in getattr(job, "allocated_nodes", None) or []:
@@ -1368,6 +1389,9 @@ class Simulation(object):
         self.final_quiescence_probe_sent = False
         t = models.qtime(self.current_time)
         if self.start_time_source == "lag_agnostic":
+            # The logical finish (START + runtime); the delivery can be later
+            # when START was back-dated past it (see start_job).
+            t = min(t, models.qtime(job.complete_time))
             self._record_release(job, t)
         # Log job completion as simulated-time event (spans from start to finish)
         if _dft_available:

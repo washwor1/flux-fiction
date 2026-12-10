@@ -137,3 +137,45 @@ def test_queue_policy_from_config_json(tmp_path):
     assert _queue_policy(str(p)) == "fcfs"
     assert _queue_policy(None) is None
     assert _queue_policy(str(tmp_path / "missing.json")) is None
+
+
+def test_completion_never_delivered_in_the_past():
+    # START back-dated to 100 with runtime 30, but events up to 200 are
+    # already delivered: the completion goes out now, not at 130.
+    sim = _sim()
+    sim.current_time = 200.0
+    assert sim._lag_agnostic_delivery(130.0) == 200.0
+    assert sim._lag_agnostic_delivery(250.0) == 250.0
+    assert sim.lag_agnostic_late_completions == 1
+    assert sim.lag_agnostic_max_late_s == pytest.approx(70.0)
+
+
+class _DoneJob:
+    def __init__(self, jobid, start, runtime, nodes):
+        self.jobid = jobid
+        self.start_time = start
+        self.elapsed_time = runtime
+        self.allocated_nodes = list(nodes)
+        self.state_transitions = {}
+        self.completed = False
+
+    @property
+    def complete_time(self):
+        return self.start_time + self.elapsed_time
+
+    def record_state_transition(self, state, t):
+        self.state_transitions[state] = t
+
+    def complete(self, adapter):
+        self.completed = True
+
+
+def test_late_delivery_keeps_logical_finish_and_release():
+    sim = _sim()
+    sim.current_time = 200.0
+    job = _DoneJob(1, 100.0, 30.0, [3])
+    sim.complete_job(job)
+    assert job.completed
+    assert job.state_transitions["COMPLETED"] == 130.0
+    assert sim._node_release[3] == 130.0
+    assert sim._last_finish_time == 130.0
