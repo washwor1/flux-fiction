@@ -75,7 +75,10 @@ class LagProbe:
         self.starts.append([str(jobid), time.monotonic(), time.time()])
 
     def _sample_loop(self):
-        while not self._stop.wait(self.sample_every_s):
+        # time.sleep, not Event.wait: E0's libfaketime 2b95f2f mis-converts
+        # sem_timedwait deadlines under the shared clock (fixed in dce7970).
+        while not self._stop.is_set():
+            time.sleep(self.sample_every_s)
             last = self._last
             if last is None:
                 continue
