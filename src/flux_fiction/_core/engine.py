@@ -458,6 +458,8 @@ def _run(
         "lag_agnostic_fcfs_order": (bool(simulation.lag_agnostic_fcfs)
                                     if simulation.start_time_source == "lag_agnostic" else None),
         "lag_agnostic_node_fallbacks": int(simulation.lag_agnostic_node_fallbacks),
+        "async_node_lookups": int(simulation.async_node_lookups),
+        "node_lookups_unresolved": int(simulation._node_lookups_pending),
         "submit_barrier_nonblocking": bool(simulation._submit_barrier_nonblocking()),
         "submit_barrier_waits": int(simulation.submit_barrier_waits),
         "deferred_start_requests": int(simulation.deferred_start_requests),
@@ -587,6 +589,9 @@ class Simulation(object):
         self._deferred_starts = set()
         self.submit_barrier_waits = 0
         self.deferred_start_requests = 0
+        # DFTracer node lists read without blocking the reactor (see start_job).
+        self.async_node_lookups = 0
+        self._node_lookups_pending = 0
         self.async_submit = bool(async_submit) and bool(
             getattr(adapter, "supports_async_submit", lambda: False)()
         )
@@ -1382,26 +1387,27 @@ class Simulation(object):
                     # that actually distinguishes nodes in the trace).
                     nodes = self._job_nodes(job) or []
                     _src = "cached" if nodes else None
-                    try:
-                        if not nodes:
-                            nodes, _src = self.adapter.nodelist_lookup(jobid)
-                    except Exception as e:
-                        logger.warning("dftrace job_start nodelist_lookup failed jobid=%s: %r", jobid, e)
-                        nodes = []
-                    if not nodes:
-                        logger.debug("dftrace job_start empty nodelist jobid=%s src=%s", jobid, _src)
-                    job.allocated_nodes = nodes
-                    node_ids = [str(n) for n in sorted(nodes)] if nodes else [""]
-                    trace_idx = getattr(job, "trace_index", None)
-                    for node_id in node_ids:
-                        dftracer.get_instance().log_event(
-                            name="job_start",
-                            cat="simulation",
-                            start_time=sim_start_time_ns,
-                            duration=gap_ns,
-                            int_args={"trace_idx": (0, -1 if trace_idx is None else int(trace_idx))},
-                            string_args={"job_id": (0, str(jobid or "")), "mhost": (0, node_id)},
+                    if not nodes and self._async_nodelist():
+                        # The events carry simulated timestamps, so they can be
+                        # written when the R lookup answers; a blocking lookup
+                        # here held up every later start request in the burst.
+                        job._nodes_pending = True
+                        self._node_lookups_pending += 1
+                        self.async_node_lookups += 1
+                        self.adapter.nodelist_lookup_async(
+                            jobid, lambda n, job=job: self._on_job_nodes(job, n)
                         )
+                    else:
+                        try:
+                            if not nodes:
+                                nodes, _src = self.adapter.nodelist_lookup(jobid)
+                        except Exception as e:
+                            logger.warning("dftrace job_start nodelist_lookup failed jobid=%s: %r", jobid, e)
+                            nodes = []
+                        if not nodes:
+                            logger.debug("dftrace job_start empty nodelist jobid=%s src=%s", jobid, _src)
+                        job.allocated_nodes = nodes
+                        self._dft_job_events(job, "job_start", sim_start_time_ns, gap_ns)
                 except Exception as e:
                     logger.debug("Failed to log job_start event: %s", e)
 
@@ -1418,6 +1424,49 @@ class Simulation(object):
                 # This completion may fall due before the event the timer is
                 # armed for.
                 self._arm_due_timer()
+
+    def _async_nodelist(self):
+        return bool(getattr(self.adapter, "supports_async_nodelist", lambda: False)())
+
+    def _dft_job_events(self, job, name, start_ns, duration_ns):
+        """One DFTracer event per allocated node (mhost), simulated timestamps."""
+        nodes = getattr(job, "allocated_nodes", None) or []
+        node_ids = [str(n) for n in sorted(nodes)] if nodes else [""]
+        trace_idx = getattr(job, "trace_index", None)
+        for node_id in node_ids:
+            dftracer.get_instance().log_event(
+                name=name,
+                cat="simulation",
+                start_time=start_ns,
+                duration=duration_ns,
+                int_args={"trace_idx": (0, -1 if trace_idx is None else int(trace_idx))},
+                string_args={"job_id": (0, str(getattr(job, "jobid", "") or "")), "mhost": (0, node_id)},
+            )
+
+    def _dft_job_complete(self, job):
+        self._dft_job_events(
+            job, "job_complete",
+            int(models.qtime(job.start_time) * 1e9),
+            int(models.qtime(job.elapsed_time) * 1e9),
+        )
+
+    def _on_job_nodes(self, job, nodes):
+        """Reply to nodelist_lookup_async(): write the job's DFTracer events."""
+        self._node_lookups_pending -= 1
+        job._nodes_pending = False
+        job.allocated_nodes = list(nodes or [])
+        if not job.allocated_nodes:
+            logger.debug("dftrace job_start empty nodelist jobid=%s src=async", job.jobid)
+        if not _dft_available:
+            return
+        try:
+            gap_ns = int(job.gap * 1e9) if hasattr(job, "gap") else 0
+            self._dft_job_events(job, "job_start",
+                                 int(models.qtime(job.start_time) * 1e9), gap_ns)
+            if "COMPLETED" in job.state_transitions:
+                self._dft_job_complete(job)
+        except Exception as e:
+            logger.debug("Failed to log DFTracer events for %s: %s", job.jobid, e)
 
     def _job_nodes(self, job):
         """Allocated node ids: cached, else parsed from the R carried by the
@@ -1510,20 +1559,9 @@ class Simulation(object):
         # Log job completion as simulated-time event (spans from start to finish)
         if _dft_available:
             try:
-                sim_start_time_ns = int(models.qtime(job.start_time) * 1e9)
-                duration_ns = int(models.qtime(job.elapsed_time) * 1e9)
-                nodes = getattr(job, "allocated_nodes", None) or []
-                node_ids = [str(n) for n in sorted(nodes)] if nodes else [""]
-                trace_idx = getattr(job, "trace_index", None)
-                for node_id in node_ids:
-                    dftracer.get_instance().log_event(
-                        name="job_complete",
-                        cat="simulation",
-                        start_time=sim_start_time_ns,
-                        duration=duration_ns,
-                        int_args={"trace_idx": (0, -1 if trace_idx is None else int(trace_idx))},
-                        string_args={"job_id": (0, str(getattr(job, "jobid", "") or "")), "mhost": (0, node_id)},
-                    )
+                # A pending node lookup writes this event when it answers.
+                if not getattr(job, "_nodes_pending", False):
+                    self._dft_job_complete(job)
             except Exception as e:
                 logger.debug("Failed to log job_complete event: %s", e)
         job.record_state_transition("COMPLETED", t)

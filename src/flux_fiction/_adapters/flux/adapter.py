@@ -437,6 +437,33 @@ class FluxAdapter:
         # fulfilled, so submit_get_id() inside the callback does not block.
         handle.then(lambda _fut: callback())
 
+    def supports_async_nodelist(self) -> bool:
+        return True
+
+    def nodelist_lookup_async(self, jobid, callback):
+        # Same lookup as the last step of stats.flux_nodelist_by_id (job-info
+        # R with eventlog updates applied), without waiting for the reply.
+        # Fluxion's jgf formats leave R with no execution section, and the job
+        # manager drops "scheduling" from the R it keeps, so the KVS copy is
+        # the only place the node list exists.
+        import flux.constants
+        from flux.job.kvslookup import job_info_lookup
+
+        def _reply(fut):
+            try:
+                nodes = stats.nodes_from_R((fut.get_decode() or {}).get("R"))
+            except Exception as e:
+                logger.debug("nodelist_lookup_async(%s) failed: %r", jobid, e)
+                nodes = []
+            callback(nodes)
+
+        job_info_lookup(
+            self._handle,
+            _lookup_jobid(jobid),
+            keys=["R"],
+            flags=flux.constants.FLUX_JOB_LOOKUP_CURRENT,
+        ).then(_reply)
+
     def start_request_nodes(self, jobid):
         # The job manager sends R with every exec start request (start.c), so
         # the allocation is known without a job-list or KVS round-trip.

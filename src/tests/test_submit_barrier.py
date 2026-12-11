@@ -176,3 +176,86 @@ def test_flux_nodes_from_R_reads_rv1_nodelist():
 
     r = {"version": 1, "execution": {"R_lite": [], "nodelist": ["node[4-5]", "node7"]}}
     assert stats.nodes_from_R(r) == [4, 5, 7]
+
+
+class _FakeDft:
+    def __init__(self):
+        self.events = []
+
+    def get_instance(self):
+        return self
+
+    def log_event(self, name, cat, start_time, duration, int_args, string_args):
+        self.events.append((name, start_time, duration, string_args["mhost"][1]))
+
+
+class _AsyncNodes(_ThenAdapter):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lookups: deque = deque()
+
+    def supports_async_nodelist(self) -> bool:
+        return True
+
+    def nodelist_lookup_async(self, jobid, callback) -> None:
+        self.lookups.append((jobid, callback))
+
+    def answer(self, nodes_by_job):
+        while self.lookups:
+            jobid, cb = self.lookups.popleft()
+            cb(nodes_by_job.get(jobid, []))
+
+
+def _dft_job(sim, adapter):
+    job = _job(nnodes=2)
+    sim.submit_job(job)
+    adapter.respond()
+    job.mark_started(models.qtime(5.0))
+    job.gap = 0.0
+    return job
+
+
+def test_dftracer_nodes_are_read_without_blocking(monkeypatch):
+    from flux_fiction._core import engine
+
+    dft = _FakeDft()
+    monkeypatch.setattr(engine, "_dft_available", True)
+    monkeypatch.setattr(engine, "dftracer", dft, raising=False)
+    adapter = _AsyncNodes()
+    sim = _simulation(adapter)
+    job = _job(nnodes=2)
+    sim.submit_job(job)
+    adapter.respond()
+
+    sim.start_job(job.jobid)
+    assert job._nodes_pending is True
+    assert sim.async_node_lookups == 1
+    # Nothing written yet, and no blocking lookup was made.
+    assert dft.events == []
+    assert "nodelist_lookup" not in adapter.calls
+
+    adapter.answer({job.jobid: [3, 4]})
+    assert sim._node_lookups_pending == 0
+    assert job.allocated_nodes == [3, 4]
+    assert [(e[0], e[3]) for e in dft.events] == [("job_start", "3"), ("job_start", "4")]
+
+
+def test_completion_before_the_node_reply_is_written_by_the_reply(monkeypatch):
+    from flux_fiction._core import engine
+
+    dft = _FakeDft()
+    monkeypatch.setattr(engine, "_dft_available", True)
+    monkeypatch.setattr(engine, "dftracer", dft, raising=False)
+    adapter = _AsyncNodes()
+    sim = _simulation(adapter)
+    job = _dft_job(sim, adapter)
+    job._nodes_pending = True
+    sim._node_lookups_pending += 1
+    adapter.nodelist_lookup_async(job.jobid, lambda n, job=job: sim._on_job_nodes(job, n))
+
+    sim.current_time = 65.0
+    sim.complete_job(job)
+    assert dft.events == []  # held for the node list
+
+    adapter.answer({job.jobid: [7]})
+    assert [(e[0], e[3]) for e in dft.events] == [("job_start", "7"), ("job_complete", "7")]

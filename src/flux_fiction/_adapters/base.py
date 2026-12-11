@@ -97,6 +97,14 @@ class Adapter(Protocol):
         '''Node ids from the pending exec start request, if it carries them.'''
         return None
 
+    def supports_async_nodelist(self) -> bool:
+        '''Whether nodelist_lookup_async() can answer from the reactor.'''
+        return False
+
+    def nodelist_lookup_async(self, jobid: int, callback) -> None:
+        '''Call callback(node_ids) from the reactor once the job's R is read.'''
+        raise NotImplementedError("adapter does not support asynchronous node lookup")
+
     def cancel_job(self, jobid: int) -> None:
         '''Cancel the job with {jobid} job id'''
     
