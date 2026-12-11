@@ -10,6 +10,7 @@ import flux_fiction._outputs.filesystem_output as filesystem_output
 import flux_fiction._outputs.vis as output_vis
 from flux_fiction.api.status import RunStatusWriter, utcnow_iso
 from flux_fiction.telemetry import TelemetryClient
+import flux_fiction._core.lagprobe as _lagprobe
 
 from flux_fiction._exec.simexec import SimpleExec  
 
@@ -312,11 +313,22 @@ def _run(
         simulation.telemetry.close()
         return EngineResult(ok=False, message=message)
 
+    lag_probe = None
+    if _lagprobe.enabled():
+        lag_probe = _lagprobe.LagProbe(adapter, f"{config.output_dir}lag_profile.json")
+        simulation.lag_probe = lag_probe
+        lag_probe.start()
     try:
         with simulation.telemetry.span("engine.reactor_run"):
             adapter.start_reactor()
         _write_wall_time(config.output_dir, simulation)
+        if lag_probe is not None:
+            lag_probe.stop_and_dump()
+            simulation.lag_probe = lag_probe = None
     except Exception as e:
+        if lag_probe is not None:
+            lag_probe.stop_and_dump()
+            simulation.lag_probe = None
         message = (
             _finalize_failure(simulation)
             or f"Error during simulation time: {e}"
@@ -600,6 +612,7 @@ class Simulation(object):
         self._last_finish_time = None   # latest emulated completion delivered
         self._last_la_start = None      # STARTED of the previous job (FCFS order)
         self.lag_agnostic_node_fallbacks = 0
+        self.lag_probe = None                   # lagprobe.LagProbe when FF_LAG_PROFILE is set
         self.lag_agnostic_late_completions = 0  # completions delivered after START + runtime
         self.lag_agnostic_max_late_s = 0.0
         self.jobtap_logging = bool(jobtap_logging)
@@ -1216,6 +1229,8 @@ class Simulation(object):
 
     def start_job(self, jobid):
         job: models.Job = self.job_map[jobid]
+        if self.lag_probe is not None:
+            self.lag_probe.record_start(jobid)
 
         self.final_quiescence_probe_sent = False
         job.real_start = time.time()
