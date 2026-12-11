@@ -82,6 +82,21 @@ class Adapter(Protocol):
         '''Block until an asynchronous submission yields its job id.'''
         raise NotImplementedError("adapter does not support asynchronous submit")
 
+    def supports_submit_then(self) -> bool:
+        '''Whether submit_then() can run a continuation on the reactor.
+
+        Without it the engine collects submit ids with a blocking drain.
+        '''
+        return False
+
+    def submit_then(self, handle, callback) -> None:
+        '''Call callback() from the reactor once the submission has its id.'''
+        raise NotImplementedError("adapter does not support submit continuations")
+
+    def start_request_nodes(self, jobid: int):
+        '''Node ids from the pending exec start request, if it carries them.'''
+        return None
+
     def cancel_job(self, jobid: int) -> None:
         '''Cancel the job with {jobid} job id'''
     

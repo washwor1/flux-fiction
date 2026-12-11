@@ -458,6 +458,9 @@ def _run(
         "lag_agnostic_fcfs_order": (bool(simulation.lag_agnostic_fcfs)
                                     if simulation.start_time_source == "lag_agnostic" else None),
         "lag_agnostic_node_fallbacks": int(simulation.lag_agnostic_node_fallbacks),
+        "submit_barrier_nonblocking": bool(simulation._submit_barrier_nonblocking()),
+        "submit_barrier_waits": int(simulation.submit_barrier_waits),
+        "deferred_start_requests": int(simulation.deferred_start_requests),
         "lag_agnostic_late_completions": int(simulation.lag_agnostic_late_completions),
         "lag_agnostic_max_late_s": float(simulation.lag_agnostic_max_late_s),
         "due_buckets_dispatched_while_waiting": int(simulation.due_buckets_dispatched),
@@ -576,6 +579,14 @@ class Simulation(object):
         # collected yet. Drained before any quiescence traffic, so the
         # scheduler is never told about a job whose id we do not hold.
         self._pending_submits = []
+        # Non-blocking submit barrier (quiescence clock + adapter continuations):
+        # submissions still waiting for their id, a probe held until they all
+        # return, and start requests that beat their own submit response.
+        self._unresolved_submits = 0
+        self._probe_waiting = None
+        self._deferred_starts = set()
+        self.submit_barrier_waits = 0
+        self.deferred_start_requests = 0
         self.async_submit = bool(async_submit) and bool(
             getattr(adapter, "supports_async_submit", lambda: False)()
         )
@@ -738,6 +749,14 @@ class Simulation(object):
     def _send_quiescence_probe(self, *, final=False):
         if self.quiescence_inflight:
             return False
+        if self._unresolved_submits and self._submit_barrier_nonblocking():
+            # Barrier without blocking: _on_submit_resolved() sends this probe
+            # when the last outstanding submission returns its id.
+            prev = self._probe_waiting
+            self._probe_waiting = {"final": bool(final) or bool(prev and prev["final"])}
+            if prev is None:
+                self.submit_barrier_waits += 1
+            return True
         # Barrier: never probe, and never accumulate expectations, while a
         # submission is still in flight. _flush_pending_quiescent_expect() is
         # only reached from here, so this one call covers both.
@@ -1172,10 +1191,19 @@ class Simulation(object):
                     self.submit_job_hook(self, job)
                 logger.debug("Submitting a new job")
                 if self.async_submit:
-                    # Start it and move on; the id is collected in
-                    # _drain_pending_submits() before any quiescence traffic.
+                    # Start it and move on. The id is collected before any
+                    # quiescence traffic: by a continuation when the adapter
+                    # supports one (the reactor keeps serving start requests
+                    # meanwhile), else by the blocking _drain_pending_submits().
                     job.submit_async(self.adapter)
-                    self._pending_submits.append(job)
+                    if self._submit_barrier_nonblocking():
+                        self._unresolved_submits += 1
+                        self.adapter.submit_then(
+                            job._submit_future,
+                            lambda job=job: self._on_submit_resolved(job),
+                        )
+                    else:
+                        self._pending_submits.append(job)
                 else:
                     job.submit(self.adapter)
             except Exception as e:
@@ -1197,6 +1225,57 @@ class Simulation(object):
             return
         self.job_map[job.jobid] = job
         logger.info("Submitted job {}".format(job.jobid))
+
+    def _submit_barrier_nonblocking(self):
+        return (
+            self.async_submit
+            and self.clock_mode == "quiescence"
+            and bool(getattr(self.adapter, "supports_submit_then", lambda: False)())
+        )
+
+    def _on_submit_resolved(self, job):
+        """Continuation of one asynchronous submission (non-blocking barrier).
+
+        The future is fulfilled, so resolve_submit() does not wait. When the
+        last outstanding submission returns, the probe held by
+        _send_quiescence_probe() goes out: the scheduler still never sees a
+        probe while a submission is in flight, but the reactor was free to
+        handle start requests in the meantime.
+        """
+        self._unresolved_submits -= 1
+        if self.failed_reason:
+            return
+        try:
+            job.resolve_submit(self.adapter)
+        except Exception as e:
+            job.record_state_transition("SUBMIT_FAILED", models.qtime(self.current_time))
+            self._fail(
+                "Submit failed (async resolve) for trace_idx={}: {}\nJobspec:\n{}"
+                .format(
+                    getattr(job, "trace_index", None),
+                    e,
+                    json.dumps(job.jobspec, indent=2, sort_keys=True, default=str),
+                )
+            )
+            self.adapter.stop_reactor()
+            return
+        self.job_map[job.jobid] = job
+        logger.info("Submitted job {}".format(job.jobid))
+        if job.jobid in self._deferred_starts:
+            self._deferred_starts.discard(job.jobid)
+            self.start_job(job.jobid)
+        if self._unresolved_submits == 0 and self._probe_waiting is not None:
+            final = self._probe_waiting["final"]
+            self._probe_waiting = None
+            try:
+                self._send_quiescence_probe(final=final)
+            except Exception as e:
+                self._fail(
+                    "Quiescent query failed at sim_time={}: {}".format(self.current_time, e)
+                )
+                self.adapter.stop_reactor()
+                return
+            self._arm_due_timer()
 
     def _drain_pending_submits(self):
         """Collect the job id of every in-flight submission.
@@ -1228,6 +1307,13 @@ class Simulation(object):
         return len(pending)
 
     def start_job(self, jobid):
+        job = self.job_map.get(jobid)
+        if job is None and self._unresolved_submits:
+            # The start request arrived before this job's submit response;
+            # _on_submit_resolved() starts it as soon as the id is known.
+            self._deferred_starts.add(jobid)
+            self.deferred_start_requests += 1
+            return
         job: models.Job = self.job_map[jobid]
         if self.lag_probe is not None:
             self.lag_probe.record_start(jobid)
@@ -1294,7 +1380,7 @@ class Simulation(object):
                     # RPC (pid/tid stay dummy/constant — this single Python
                     # process emulates every node, so mhost is the only field
                     # that actually distinguishes nodes in the trace).
-                    nodes = getattr(job, "allocated_nodes", None) or []
+                    nodes = self._job_nodes(job) or []
                     _src = "cached" if nodes else None
                     try:
                         if not nodes:
@@ -1333,6 +1419,19 @@ class Simulation(object):
                 # armed for.
                 self._arm_due_timer()
 
+    def _job_nodes(self, job):
+        """Allocated node ids: cached, else parsed from the R carried by the
+        pending exec start request (no RPC). Empty if neither is available."""
+        nodes = getattr(job, "allocated_nodes", None)
+        if nodes:
+            return nodes
+        getter = getattr(self.adapter, "start_request_nodes", None)
+        nodes = getter(job.jobid) if getter is not None else None
+        if nodes:
+            job.allocated_nodes = list(nodes)
+            return job.allocated_nodes
+        return []
+
     def _lag_agnostic_start(self, job):
         """STARTED as an infinitely fast scheduler would have produced it.
 
@@ -1349,7 +1448,7 @@ class Simulation(object):
         floor = models.qtime(job.submit_time)
         avail = None
         if self.lag_agnostic_rule == "nodes":
-            nodes = getattr(job, "allocated_nodes", None)
+            nodes = self._job_nodes(job)
             if not nodes:
                 try:
                     nodes, _src = self.adapter.nodelist_lookup(job.jobid)

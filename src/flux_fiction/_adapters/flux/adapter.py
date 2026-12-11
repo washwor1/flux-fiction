@@ -429,6 +429,26 @@ class FluxAdapter:
     def submit_get_id(self, handle) -> int:
         return flux.job.submit_get_id(handle)
 
+    def supports_submit_then(self) -> bool:
+        return True
+
+    def submit_then(self, handle, callback):
+        # Runs on the reactor once job-ingest has answered; the future is then
+        # fulfilled, so submit_get_id() inside the callback does not block.
+        handle.then(lambda _fut: callback())
+
+    def start_request_nodes(self, jobid):
+        # The job manager sends R with every exec start request (start.c), so
+        # the allocation is known without a job-list or KVS round-trip.
+        msg = self._pending_start_msgs.get(jobid)
+        if msg is None:
+            return None
+        try:
+            return stats.nodes_from_R(msg.payload.get("R"))
+        except Exception as e:
+            logger.debug("start_request_nodes(%s) failed: %r", jobid, e)
+            return None
+
     def cancel_job(self, jobid):
         return flux.job.RAW.cancel(self._handle, jobid, "Canceled by emulator")
     
