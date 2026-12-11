@@ -259,3 +259,48 @@ def test_completion_before_the_node_reply_is_written_by_the_reply(monkeypatch):
 
     adapter.answer({job.jobid: [7]})
     assert [(e[0], e[3]) for e in dft.events] == [("job_start", "7"), ("job_complete", "7")]
+
+
+class _AsyncKvs(MockAdapter):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.kvs_requests: deque = deque()
+
+    def supports_async_kvs_stats(self) -> bool:
+        return True
+
+    def get_kvs_stats_async(self, callback) -> None:
+        self.kvs_requests.append(callback)
+
+    def get_kvs_stats(self):
+        raise AssertionError("the blocking KVS stats path must not be used")
+
+
+def test_kvs_stats_sample_does_not_block_and_keeps_its_sim_time(tmp_path):
+    adapter = _AsyncKvs()
+    sim = Simulation(adapter, events.EventList(), {}, output_dir=None)
+    adapter.open(sim)
+    sim.current_time = 10.0
+    sim.sample_kvs_stats()
+    sim.current_time = 20.0
+    sim.sample_kvs_stats()
+    assert sim.kvs_samples == [] and sim._kvs_stats_pending == 2
+
+    # Answers arrive later (here out of order); each keeps its request time.
+    second, first = adapter.kvs_requests.pop(), adapter.kvs_requests.pop()
+    second({"dbfile_size": 200, "object_count": 2})
+    first(RuntimeError("module not loaded"))
+    assert sim._kvs_stats_pending == 0
+    out = tmp_path / "kvs.csv"
+    sim.dump_kvs_timeseries(str(out))
+    lines = out.read_text().splitlines()
+    assert lines == ["time,dbfile_size,object_count", "10.0,,", "20.0,200,2"]
+
+
+def test_kvs_stats_sync_path_unchanged_for_plain_adapters():
+    adapter = MockAdapter()
+    sim = Simulation(adapter, events.EventList(), {}, output_dir=None)
+    adapter.open(sim)
+    sim.current_time = 3.0
+    sim.sample_kvs_stats()
+    assert sim.kvs_samples == [{"time": 3.0, "dbfile_size": 0, "object_count": 0}]

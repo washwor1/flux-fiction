@@ -228,6 +228,21 @@ class FluxAdapter:
     def get_kvs_stats(self) -> dict:
         return stats.get_kvs_stats(self._handle)
 
+    def supports_async_kvs_stats(self) -> bool:
+        return True
+
+    def get_kvs_stats_async(self, callback):
+        # The request `flux module stats content-sqlite` sends, without forking
+        # the CLI and waiting for it on every timestep.
+        def _reply(fut):
+            try:
+                st = fut.get()
+            except Exception as e:
+                st = e
+            callback(st)
+
+        self._handle.rpc("content-sqlite.stats-get").then(_reply)
+
     def get_flux_module_stats(self, module_name: str) -> dict:
         return stats.get_module_stats(self._handle, module_name)
 

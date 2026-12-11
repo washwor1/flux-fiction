@@ -97,6 +97,14 @@ class Adapter(Protocol):
         '''Node ids from the pending exec start request, if it carries them.'''
         return None
 
+    def supports_async_kvs_stats(self) -> bool:
+        '''Whether get_kvs_stats_async() can answer from the reactor.'''
+        return False
+
+    def get_kvs_stats_async(self, callback) -> None:
+        '''Call callback(stats dict, or the exception) once the KVS stats arrive.'''
+        raise NotImplementedError("adapter does not support asynchronous KVS stats")
+
     def supports_async_nodelist(self) -> bool:
         '''Whether nodelist_lookup_async() can answer from the reactor.'''
         return False

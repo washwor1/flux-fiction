@@ -460,6 +460,7 @@ def _run(
         "lag_agnostic_node_fallbacks": int(simulation.lag_agnostic_node_fallbacks),
         "async_node_lookups": int(simulation.async_node_lookups),
         "node_lookups_unresolved": int(simulation._node_lookups_pending),
+        "kvs_stats_unresolved": int(simulation._kvs_stats_pending),
         "submit_barrier_nonblocking": bool(simulation._submit_barrier_nonblocking()),
         "submit_barrier_waits": int(simulation.submit_barrier_waits),
         "deferred_start_requests": int(simulation.deferred_start_requests),
@@ -606,7 +607,8 @@ class Simulation(object):
         self.time_step = 0
         self.pending_start_msgs = {} 
         self.queue_wait = None
-        self.kvs_samples = []          
+        self.kvs_samples = []
+        self._kvs_stats_pending = 0          
         self.kvs_sample_every = 1      
         self.kvs_module_name = "content-sqlite"
         self.batch_job_starts = bool(batch_job_starts)
@@ -813,28 +815,43 @@ class Simulation(object):
         Record a KVS stat snapshot at current sim time.
         Stores: time, dbfile_size, object_count (if available)
         """
+        t = float(self.current_time)
+        if bool(getattr(self.adapter, "supports_async_kvs_stats", lambda: False)()):
+            self._kvs_stats_pending += 1
+            self.adapter.get_kvs_stats_async(lambda st, t=t: self._on_kvs_stats(t, st))
+            return
         try:
             st = self.adapter.get_kvs_stats()
-            self.kvs_samples.append({
-                "time": float(self.current_time),
-                "dbfile_size": int(st.get("dbfile_size", 0)),
-                "object_count": int(st.get("object_count", 0)),
-            })
         except Exception as e:
-            # Don't crash the sim for metrics
-            logger.warning("KVS sample failed at time=%s: %s", self.current_time, e)
-            self.kvs_samples.append({
-                "time": float(self.current_time),
-                "dbfile_size": "",
-                "object_count": "",
-            })
+            st = e
+        self._record_kvs_sample(t, st)
+
+    def _on_kvs_stats(self, t, st):
+        self._kvs_stats_pending -= 1
+        self._record_kvs_sample(t, st)
+
+    def _record_kvs_sample(self, t, st):
+        if isinstance(st, dict):
+            try:
+                self.kvs_samples.append({
+                    "time": t,
+                    "dbfile_size": int(st.get("dbfile_size", 0)),
+                    "object_count": int(st.get("object_count", 0)),
+                })
+                return
+            except Exception as e:
+                st = e
+        # Don't crash the sim for metrics
+        logger.warning("KVS sample failed at time=%s: %s", t, st)
+        self.kvs_samples.append({"time": t, "dbfile_size": "", "object_count": ""})
 
     def dump_kvs_timeseries(self, out_path: str):
         fieldnames = ["time", "dbfile_size", "object_count"]
         with open(out_path, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=fieldnames)
             w.writeheader()
-            for row in self.kvs_samples:
+            # Asynchronous samples are recorded when they answer.
+            for row in sorted(self.kvs_samples, key=lambda r: r["time"]):
                 w.writerow(row)
 
     def dump_scheduler_state(self, label=""):
